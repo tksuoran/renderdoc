@@ -795,6 +795,62 @@ static QJsonObject tool_get_debug_messages(ICaptureContext &ctx, QObject *anchor
 }
 
 /////////////////////////////////////////////////////////////////////////////////////////////
+// target enumeration (shared by attach_to_process's already-present check and the connect tools)
+
+struct TargetInfo
+{
+  uint32_t ident = 0;
+  uint32_t pid = 0;
+  QString target;
+  QString api;
+  bool busy = false;
+  QString busyClient;
+};
+
+// Enumerate RenderDoc target-control connections active on the local machine. For each, a
+// short-lived connection is opened (without forcing) just to read identifying metadata.
+static QList<TargetInfo> enumerateLocalTargets()
+{
+  QList<TargetInfo> out;
+
+  uint32_t ident = 0;
+  for(int guard = 0; guard < 256; guard++)
+  {
+    ident = RENDERDOC_EnumerateRemoteTargets(rdcstr(), ident);
+    if(ident == 0)
+      break;
+
+    TargetInfo ti;
+    ti.ident = ident;
+
+    // don't force the connection - we don't want to kick off whoever is already controlling it
+    ITargetControl *c =
+        RENDERDOC_CreateTargetControl(rdcstr(), ident, rdcstr("renderdoc-mcp-enum"), false);
+    if(c)
+    {
+      if(c->Connected())
+      {
+        ti.pid = c->GetPID();
+        ti.target = qs(c->GetTarget());
+        ti.api = qs(c->GetAPI());
+      }
+      else
+      {
+        ti.busy = true;
+        ti.busyClient = qs(c->GetBusyClient());
+        ti.target = qs(c->GetTarget());
+        ti.pid = c->GetPID();
+      }
+      c->Shutdown();
+    }
+
+    out.append(ti);
+  }
+
+  return out;
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////
 // process attach / capture tools
 //
 // Unlike the inspection tools above (which read the open replay capture), these drive the capture
@@ -884,6 +940,23 @@ static QJsonObject tool_attach_to_process(MCPServer *server, ICaptureContext &ct
     return errorObj(QFormatStr("Already attached to %1 [PID %2]. Call detach_process first.")
                         .arg(s.target)
                         .arg(s.pid));
+  }
+
+  // Refuse to inject if the process already has RenderDoc loaded (it's exposing a target-control
+  // port). Injecting a second copy collides with the existing one and trips RenderDoc's
+  // multi-instance guard; connect_to_target is the right tool for an already-enabled app.
+  for(const TargetInfo &t : enumerateLocalTargets())
+  {
+    if(t.pid == pid)
+    {
+      isError = true;
+      return errorObj(
+          QFormatStr("PID %1 (%2) already has RenderDoc loaded (target ident %3). Use "
+                     "connect_to_target instead of injecting a second copy.")
+              .arg(pid)
+              .arg(t.target.isEmpty() ? lit("unknown") : t.target)
+              .arg(t.ident));
+    }
   }
 
   // inject RenderDoc into the running process. waitForExit=false returns once injection completes,
@@ -1026,64 +1099,12 @@ static QJsonObject tool_trigger_capture(MCPServer *server, ICaptureContext &ctx,
 }
 
 /////////////////////////////////////////////////////////////////////////////////////////////
-// target enumeration / connect (for apps that already have RenderDoc loaded)
+// target connect tools (for apps that already have RenderDoc loaded)
 //
 // Unlike attach_to_process (which injects), these talk to RenderDoc instances already present in
 // a process - e.g. an app that loaded the RenderDoc layer or the in-application API. Such an app
-// exposes a target-control port; we enumerate those ports and connect to one without injecting.
-
-struct TargetInfo
-{
-  uint32_t ident = 0;
-  uint32_t pid = 0;
-  QString target;
-  QString api;
-  bool busy = false;
-  QString busyClient;
-};
-
-// Enumerate RenderDoc target-control connections active on the local machine. For each, a
-// short-lived connection is opened (without forcing) just to read identifying metadata.
-static QList<TargetInfo> enumerateLocalTargets()
-{
-  QList<TargetInfo> out;
-
-  uint32_t ident = 0;
-  for(int guard = 0; guard < 256; guard++)
-  {
-    ident = RENDERDOC_EnumerateRemoteTargets(rdcstr(), ident);
-    if(ident == 0)
-      break;
-
-    TargetInfo ti;
-    ti.ident = ident;
-
-    // don't force the connection - we don't want to kick off whoever is already controlling it
-    ITargetControl *c =
-        RENDERDOC_CreateTargetControl(rdcstr(), ident, rdcstr("renderdoc-mcp-enum"), false);
-    if(c)
-    {
-      if(c->Connected())
-      {
-        ti.pid = c->GetPID();
-        ti.target = qs(c->GetTarget());
-        ti.api = qs(c->GetAPI());
-      }
-      else
-      {
-        ti.busy = true;
-        ti.busyClient = qs(c->GetBusyClient());
-        ti.target = qs(c->GetTarget());
-        ti.pid = c->GetPID();
-      }
-      c->Shutdown();
-    }
-
-    out.append(ti);
-  }
-
-  return out;
-}
+// exposes a target-control port; we connect to one (enumerated by enumerateLocalTargets above)
+// without injecting.
 
 static QJsonObject tool_list_targets(MCPServer *server, bool &isError)
 {

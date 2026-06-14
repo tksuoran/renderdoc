@@ -153,6 +153,48 @@ RenderDoc instance it already exposes:
    target (a target-control connection is version-sensitive).
 3. `trigger_capture` / `get_attach_status` / `detach_process` — as above.
 
+### Running this build alongside an installed RenderDoc
+
+Because only this fork has the MCP server, you typically run it next to a stock RenderDoc you keep
+installed. The catch is **Vulkan**: RenderDoc captures Vulkan via a loader *layer*, and an
+installed RenderDoc registers an implicit layer system-wide. If your app ends up with two
+RenderDoc copies (the installed layer + this build) it hits RenderDoc's multi-instance
+`__debugbreak()`. Two rules avoid that:
+
+**1. For an already-RenderDoc-enabled app, connect — don't inject.** `connect_to_target` (above)
+attaches to the RenderDoc the app already has; `attach_to_process` would add a conflicting second
+copy. `attach_to_process` now detects this and refuses with a pointer to `connect_to_target`. A
+target-control connection is version-sensitive, so the connecting qrenderdoc and the layer in the
+app must be the **same build** — i.e. this one.
+
+**2. Make this build's layer the one that loads, without touching the registry.** All RenderDoc
+builds share the Vulkan layer name `VK_LAYER_RENDERDOC_Capture` and the enable var
+`ENABLE_VULKAN_RENDERDOC_CAPTURE`; only the **disable var is version-specific**
+(`DISABLE_VULKAN_RENDERDOC_CAPTURE_<major>_<minor>`). So you suppress the *other* installed builds
+by their version vars and point the loader at this build. Set these in the **target app's
+environment, before it creates its `VkInstance`**:
+
+| Variable | Value | Purpose |
+|---|---|---|
+| `DISABLE_VULKAN_RENDERDOC_CAPTURE_<maj>_<min>` | `1` | One per *other* installed RenderDoc (e.g. `..._1_44` for a 1.44 install). Find the numbers in each install's `renderdoc.json` `disable_environment`. |
+| `VK_ADD_IMPLICIT_LAYER_PATH` | path to this build's output dir (contains its `renderdoc.json`) | Lets the loader discover this build's layer. Needs Vulkan loader ≥ 1.3.234. |
+| `ENABLE_VULKAN_RENDERDOC_CAPTURE` | `1` | Activates the (now only) enabled RenderDoc layer — this build's. |
+
+`disable` beats `enable` in the loader, so the other builds stay off while this one (whose
+version-specific disable var you did *not* set) loads. Result: exactly one `renderdoc.dll` in the
+process — this build's — and the app appears in `list_targets`.
+
+Verify with the VS *Modules* window / Process Explorer: a single `renderdoc.dll`, loaded from this
+build's directory, and no `__debugbreak`.
+
+For an older loader (< 1.3.234, so `VK_ADD_IMPLICIT_LAYER_PATH` is ignored), enable the layer
+explicitly instead: set `VK_ADD_LAYER_PATH` to this build's dir (plus the `DISABLE_…` vars) and add
+`"VK_LAYER_RENDERDOC_Capture"` to `VkInstanceCreateInfo::ppEnabledLayerNames`.
+
+> The disable-var version numbers track the *installed* RenderDoc versions; update them if you
+> upgrade or remove an install. This is per-process setup only — the system-wide registration of
+> your stock RenderDoc is never modified.
+
 ### Limits and behaviour
 
 - Request bodies are capped at 8 MiB; header block at 64 KiB.
@@ -239,7 +281,7 @@ behave identically. See [Attaching to a running process](#attaching-to-a-running
 | Tool | Arguments | Returns |
 |---|---|---|
 | `list_processes` | `offset`, `limit`, `filter` | Running local processes: pid, name, window title, command line. `filter` is a case-insensitive substring on the name. |
-| `attach_to_process` | `pid` *(required)* | Injects RenderDoc into the process and opens a control connection. Returns the target name, PID and API. Errors if injection is disabled or a process is already attached. |
+| `attach_to_process` | `pid` *(required)* | Injects RenderDoc into the process and opens a control connection. Returns the target name, PID and API. Errors if injection is disabled, a process is already attached, or **the target already has RenderDoc loaded** — in that case it points you to `connect_to_target` rather than injecting a conflicting second copy. |
 | `list_targets` | — | RenderDoc instances already running in local processes (apps that loaded the layer / in-app API). Each entry: `ident`, `pid`, `target` name, `api`, and `busy`/`busyClient` if another client holds it. Connectable without injecting. |
 | `connect_to_target` | `ident` *or* `pid` | Connects to an already-running RenderDoc target (from `list_targets`) without injecting. Pass its `ident`, or a `pid` to resolve the ident automatically. |
 | `get_attach_status` | — | `attached` flag and, when attached, the target name, PID, API, whether it is presenting/capturable, and how many captures it has produced. |
