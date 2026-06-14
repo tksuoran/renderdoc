@@ -60,10 +60,15 @@ The `get_*` pipeline-state tools beyond `get_pipeline_state` expose the per-stag
 Pipeline State viewer tabs as **metadata only** — ids, slots, formats and sizes, never GPU data
 contents. Most read the API-agnostic `PipeState` (vertex input, viewports/scissors, rasterizer,
 blend, depth-stencil, resource bindings, constant buffers); `get_resource_bindings` /
-`get_constant_buffers` take a `stage` argument. The last four reach into the API-specific pipeline
-state for what `PipeState` abstracts away: `get_multisample_state` (MSAA, all APIs),
-`get_resource_states` (Vulkan image layouts / D3D12 resource states), `get_push_constants` (Vulkan
-push constants / D3D12 root constants) and `get_root_signature` (D3D12 only).
+`get_constant_buffers` take a `stage` argument. Four reach into the API-specific pipeline state for
+what `PipeState` abstracts away: `get_multisample_state` (MSAA, all APIs), `get_resource_states`
+(Vulkan image layouts / D3D12 resource states), `get_push_constants` (Vulkan push constants / D3D12
+root constants) and `get_root_signature` (D3D12 only).
+
+Data readback (actual GPU data, run on the replay thread): `get_buffer_data` (raw buffer bytes as
+hex), `pick_pixel` (one texture pixel), `get_texture_minmax` (value range over a subresource) and
+`get_constant_buffer_contents` (the live, decoded constant-block variable tree — also push
+constants / root constants / uniforms).
 
 Process attach / connect / capture (capture side): `list_processes`, `attach_to_process`,
 `list_targets`, `connect_to_target`, `get_attach_status`, `trigger_capture`, `detach_process`.

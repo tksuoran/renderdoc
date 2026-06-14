@@ -27,6 +27,7 @@
 // GUIInvoke::blockcall (to read CaptureContext cached data) and into the replay thread via
 // ICaptureContext::Replay().BlockInvoke (for replay-controller queries).
 
+#include <QByteArray>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonValue>
@@ -1225,6 +1226,418 @@ static QJsonObject tool_get_root_signature(ICaptureContext &ctx, QObject *anchor
   return o;
 }
 
+/////////////////////////////////////////////////////////////////////////////////////////////
+// data readback tools
+//
+// Everything above returns metadata. These return actual GPU data, which means a replay-controller
+// query: the read runs on the replay thread via ctx.Replay().BlockInvoke(...) (like
+// disassemble_shader), after resolving ids / gathering bound state on the UI thread. Payloads are
+// bounded (buffer reads are length-capped; constant-buffer variable trees have a node budget).
+
+// Resolve a resource id string (as produced by the list_* tools) back to a ResourceId. Must run on
+// the UI thread (reads the cached resource list).
+static bool resolveResourceId(ICaptureContext &ctx, const QString &idStr, ResourceId &out)
+{
+  for(const ResourceDescription &res : ctx.GetResources())
+  {
+    if(resIdStr(res.resourceId) == idStr)
+    {
+      out = res.resourceId;
+      return true;
+    }
+  }
+  return false;
+}
+
+// The id argument is accepted as either "resourceId" or "id" for convenience.
+static QString readIdArg(const QJsonObject &args)
+{
+  QString id = args.value(lit("resourceId")).toString();
+  if(id.isEmpty())
+    id = args.value(lit("id")).toString();
+  return id;
+}
+
+// Serialise a PixelValue using the interpretation that matches the texture's component type.
+static QJsonArray pixelValueJson(const PixelValue &pv, CompType ct)
+{
+  QJsonArray a;
+  for(int i = 0; i < 4; i++)
+  {
+    if(ct == CompType::UInt)
+      a.append((qint64)pv.uintValue[i]);
+    else if(ct == CompType::SInt)
+      a.append(pv.intValue[i]);
+    else
+      a.append(pv.floatValue[i]);
+  }
+  return a;
+}
+
+// Serialise the scalar/vector/matrix value of a leaf shader variable, reading the union member that
+// matches its basic type.
+static QJsonArray shaderVarValueJson(const ShaderVariable &v)
+{
+  int n = (int)v.rows * (int)v.columns;
+  if(n < 1)
+    n = 1;
+  if(n > 16)
+    n = 16;
+
+  QJsonArray a;
+  for(int i = 0; i < n; i++)
+  {
+    switch(v.type)
+    {
+      case VarType::Double: a.append(v.value.f64v[i]); break;
+      case VarType::Half: a.append((double)(float)v.value.f16v[i]); break;
+      case VarType::SInt: a.append(v.value.s32v[i]); break;
+      case VarType::SShort: a.append(v.value.s16v[i]); break;
+      case VarType::SByte: a.append(v.value.s8v[i]); break;
+      case VarType::SLong: a.append((qint64)v.value.s64v[i]); break;
+      case VarType::UInt: a.append((qint64)v.value.u32v[i]); break;
+      case VarType::UShort: a.append((qint64)v.value.u16v[i]); break;
+      case VarType::UByte: a.append((qint64)v.value.u8v[i]); break;
+      case VarType::ULong: a.append((qint64)v.value.u64v[i]); break;
+      case VarType::Bool: a.append(v.value.u32v[i] != 0); break;
+      case VarType::Float:
+      default: a.append(v.value.f32v[i]); break;
+    }
+  }
+  return a;
+}
+
+// Recursively serialise a decoded shader variable (struct/array members or a leaf value). 'budget'
+// bounds the total number of nodes emitted so a huge array can't blow the payload.
+static QJsonObject shaderVarJson(const ShaderVariable &v, int &budget)
+{
+  QJsonObject o;
+  o[lit("name")] = qs(v.name);
+  o[lit("type")] = ToQStr(v.type);
+
+  if(!v.members.empty())
+  {
+    QJsonArray m;
+    for(const ShaderVariable &child : v.members)
+    {
+      if(budget <= 0)
+      {
+        o[lit("truncated")] = true;
+        break;
+      }
+      budget--;
+      m.append(shaderVarJson(child, budget));
+    }
+    o[lit("members")] = m;
+  }
+  else
+  {
+    if(v.rows > 1)
+      o[lit("rows")] = v.rows;
+    if(v.columns > 1)
+      o[lit("columns")] = v.columns;
+    o[lit("value")] = shaderVarValueJson(v);
+  }
+  return o;
+}
+
+static QJsonObject tool_get_buffer_data(ICaptureContext &ctx, QObject *anchor,
+                                        const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  const QString idStr = readIdArg(args);
+  if(idStr.isEmpty())
+  {
+    isError = true;
+    return errorObj(lit("Missing required argument 'resourceId' (a buffer id from a list_* tool)."));
+  }
+
+  uint64_t offset = (uint64_t)args.value(lit("offset")).toDouble(0);
+  int length = args.value(lit("length")).toInt(256);
+  if(length < 1)
+    length = 1;
+  if(length > 65536)
+    length = 65536;
+
+  ResourceId id;
+  bool found = false;
+  uint64_t bufLen = 0;
+  GUIInvoke::blockcall(anchor, [&]() {
+    if(!resolveResourceId(ctx, idStr, id))
+      return;
+    BufferDescription *b = ctx.GetBuffer(id);
+    if(!b)
+      return;
+    found = true;
+    bufLen = b->length;
+  });
+
+  if(!found)
+  {
+    isError = true;
+    return errorObj(lit("No buffer found with id ") + idStr);
+  }
+
+  if(offset > bufLen)
+    offset = bufLen;
+  uint64_t readLen = (uint64_t)length;
+  if(readLen > bufLen - offset)
+    readLen = bufLen - offset;
+
+  bytebuf data;
+  ctx.Replay().BlockInvoke(
+      [&](IReplayController *r) { data = r->GetBufferData(id, offset, readLen); });
+
+  const QByteArray raw((const char *)data.data(), (int)data.size());
+
+  QJsonObject o;
+  o[lit("resource")] = idStr;
+  o[lit("bufferByteLength")] = (qint64)bufLen;
+  o[lit("byteOffset")] = (qint64)offset;
+  o[lit("returnedBytes")] = (qint64)data.size();
+  o[lit("truncated")] = (offset + (uint64_t)data.size() < bufLen);
+  o[lit("hex")] = QString::fromLatin1(raw.toHex().constData());
+  return o;
+}
+
+static QJsonObject tool_pick_pixel(ICaptureContext &ctx, QObject *anchor, const QJsonObject &args,
+                                   bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  const QString idStr = readIdArg(args);
+  if(idStr.isEmpty())
+  {
+    isError = true;
+    return errorObj(lit("Missing required argument 'resourceId' (a texture id from a list_* tool)."));
+  }
+  if(!args.contains(lit("x")) || !args.contains(lit("y")))
+  {
+    isError = true;
+    return errorObj(lit("Missing required arguments 'x' and 'y' (pixel coordinates, top-left origin)."));
+  }
+
+  const uint32_t x = (uint32_t)args.value(lit("x")).toDouble();
+  const uint32_t y = (uint32_t)args.value(lit("y")).toDouble();
+  const uint32_t mip = (uint32_t)args.value(lit("mip")).toInt(0);
+  const uint32_t slice = (uint32_t)args.value(lit("slice")).toInt(0);
+  const uint32_t sample = (uint32_t)args.value(lit("sample")).toInt(0);
+
+  ResourceId id;
+  bool found = false;
+  CompType ct = CompType::Float;
+  uint32_t w = 0, h = 0;
+  GUIInvoke::blockcall(anchor, [&]() {
+    if(!resolveResourceId(ctx, idStr, id))
+      return;
+    TextureDescription *t = ctx.GetTexture(id);
+    if(!t)
+      return;
+    found = true;
+    ct = t->format.compType;
+    w = t->width;
+    h = t->height;
+  });
+
+  if(!found)
+  {
+    isError = true;
+    return errorObj(lit("No texture found with id ") + idStr);
+  }
+
+  const Subresource sub(mip, slice, sample);
+  PixelValue pv = {};
+  ctx.Replay().BlockInvoke(
+      [&](IReplayController *r) { pv = r->PickPixel(id, x, y, sub, CompType::Typeless); });
+
+  QJsonObject o;
+  o[lit("resource")] = idStr;
+  o[lit("x")] = (qint64)x;
+  o[lit("y")] = (qint64)y;
+  o[lit("mip")] = (qint64)mip;
+  o[lit("slice")] = (qint64)slice;
+  o[lit("sample")] = (qint64)sample;
+  o[lit("width")] = (qint64)w;
+  o[lit("height")] = (qint64)h;
+  o[lit("componentType")] = ToQStr(ct);
+  o[lit("value")] = pixelValueJson(pv, ct);
+  return o;
+}
+
+static QJsonObject tool_get_texture_minmax(ICaptureContext &ctx, QObject *anchor,
+                                           const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  const QString idStr = readIdArg(args);
+  if(idStr.isEmpty())
+  {
+    isError = true;
+    return errorObj(lit("Missing required argument 'resourceId' (a texture id from a list_* tool)."));
+  }
+
+  const uint32_t mip = (uint32_t)args.value(lit("mip")).toInt(0);
+  const uint32_t slice = (uint32_t)args.value(lit("slice")).toInt(0);
+  const uint32_t sample = (uint32_t)args.value(lit("sample")).toInt(0);
+
+  ResourceId id;
+  bool found = false;
+  CompType ct = CompType::Float;
+  GUIInvoke::blockcall(anchor, [&]() {
+    if(!resolveResourceId(ctx, idStr, id))
+      return;
+    TextureDescription *t = ctx.GetTexture(id);
+    if(!t)
+      return;
+    found = true;
+    ct = t->format.compType;
+  });
+
+  if(!found)
+  {
+    isError = true;
+    return errorObj(lit("No texture found with id ") + idStr);
+  }
+
+  const Subresource sub(mip, slice, sample);
+  rdcpair<PixelValue, PixelValue> mm;
+  ctx.Replay().BlockInvoke(
+      [&](IReplayController *r) { mm = r->GetMinMax(id, sub, CompType::Typeless); });
+
+  QJsonObject o;
+  o[lit("resource")] = idStr;
+  o[lit("mip")] = (qint64)mip;
+  o[lit("slice")] = (qint64)slice;
+  o[lit("sample")] = (qint64)sample;
+  o[lit("componentType")] = ToQStr(ct);
+  o[lit("min")] = pixelValueJson(mm.first, ct);
+  o[lit("max")] = pixelValueJson(mm.second, ct);
+  return o;
+}
+
+static QJsonObject tool_get_constant_buffer_contents(ICaptureContext &ctx, QObject *anchor,
+                                                     const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  ShaderStage stage = ShaderStage::Vertex;
+  if(!parseStage(args.value(lit("stage")).toString(), stage))
+  {
+    isError = true;
+    return errorObj(
+        lit("Missing or invalid 'stage' (vertex|hull|domain|geometry|pixel|compute)."));
+  }
+
+  const int slot = args.value(lit("slot")).toInt(0);
+  const uint32_t arrayIndex = (uint32_t)args.value(lit("arrayIndex")).toInt(0);
+
+  // gather everything GetCBufferVariableContents needs on the UI thread
+  ResourceId pipeline, shader, buffer;
+  rdcstr entry;
+  uint64_t offset = 0, length = 0;
+  QString cbName;
+  uint32_t eid = 0;
+  bool bufferBacked = false;
+  bool found = false;
+  bool badSlot = false;
+  GUIInvoke::blockcall(anchor, [&]() {
+    eid = ctx.CurEvent();
+    const PipeState &pipe = ctx.CurPipelineState();
+    const ShaderReflection *refl = pipe.GetShaderReflection(stage);
+    if(!refl)
+      return;
+    if(slot < 0 || slot >= refl->constantBlocks.count())
+    {
+      badSlot = true;
+      return;
+    }
+    found = true;
+
+    const ConstantBlock &cb = refl->constantBlocks[slot];
+    cbName = qs(cb.name);
+    bufferBacked = cb.bufferBacked;
+    shader = refl->resourceId;
+    entry = refl->entryPoint;
+    pipeline = (stage == ShaderStage::Compute) ? pipe.GetComputePipelineObject()
+                                               : pipe.GetGraphicsPipelineObject();
+
+    const UsedDescriptor ud = pipe.GetConstantBlock(stage, (uint32_t)slot, arrayIndex);
+    buffer = ud.descriptor.resource;
+    offset = ud.descriptor.byteOffset;
+    length = ud.descriptor.byteSize;
+  });
+
+  if(badSlot)
+  {
+    isError = true;
+    return errorObj(lit("Constant block 'slot' is out of range for the shader at this stage (see "
+                        "get_shader / get_constant_buffers for valid slots)."));
+  }
+  if(!found)
+  {
+    isError = true;
+    return errorObj(lit("No shader bound at the requested stage for the current event."));
+  }
+
+  // a whole-buffer size sentinel means "read the rest of the buffer", which the API expresses as 0
+  if(length == 0xFFFFFFFFull || length == 0xFFFFFFFFFFFFFFFFull)
+    length = 0;
+
+  rdcarray<ShaderVariable> vars;
+  ctx.Replay().BlockInvoke([&](IReplayController *r) {
+    vars = r->GetCBufferVariableContents(pipeline, shader, stage, entry, (uint32_t)slot, buffer,
+                                         offset, length);
+  });
+
+  QJsonObject o;
+  o[lit("eventId")] = (qint64)eid;
+  o[lit("stage")] = ToQStr(stage);
+  o[lit("slot")] = slot;
+  o[lit("name")] = cbName;
+  o[lit("bufferBacked")] = bufferBacked;
+  if(buffer != ResourceId())
+  {
+    o[lit("buffer")] = resIdStr(buffer);
+    o[lit("byteOffset")] = (qint64)offset;
+  }
+
+  int budget = 4096;
+  QJsonArray arr;
+  for(const ShaderVariable &v : vars)
+  {
+    if(budget <= 0)
+    {
+      o[lit("truncated")] = true;
+      break;
+    }
+    budget--;
+    arr.append(shaderVarJson(v, budget));
+  }
+  o[lit("variables")] = arr;
+  return o;
+}
+
 static QJsonObject tool_list_resources(ICaptureContext &ctx, QObject *anchor,
                                        const QJsonObject &args, bool &isError)
 {
@@ -2227,6 +2640,70 @@ QJsonArray MCPServer::toolDefinitions()
           "/ descriptor tables with their ranges) and static samplers. D3D12 captures only."),
       QJsonObject()));
 
+  // data readback tools (actual GPU data, not metadata)
+
+  {
+    QJsonObject props;
+    props[lit("resourceId")] = prop(lit("string"), lit("The buffer resource id (e.g. from "
+                                                       "list_buffers / get_vertex_input)."));
+    props[lit("offset")] = prop(lit("integer"), lit("Byte offset to start reading from (default 0)."));
+    props[lit("length")] = prop(lit("integer"), lit("Number of bytes to read (default 256, max "
+                                                    "65536)."));
+    tools.append(toolDef(
+        lit("get_buffer_data"),
+        lit("Read raw bytes from a buffer resource and return them as a hex string. This reads "
+            "actual GPU data (vertex/index/storage/constant buffer backing). Length-capped; reports "
+            "the total buffer size and whether the result was truncated."),
+        props, QStringList() << lit("resourceId")));
+  }
+
+  {
+    QJsonObject props;
+    props[lit("resourceId")] = prop(lit("string"), lit("The texture resource id (from list_textures "
+                                                       "/ get_pipeline_state)."));
+    props[lit("x")] = prop(lit("integer"), lit("Pixel x coordinate (top-left origin)."));
+    props[lit("y")] = prop(lit("integer"), lit("Pixel y coordinate (top-left origin)."));
+    props[lit("mip")] = prop(lit("integer"), lit("Mip level (default 0)."));
+    props[lit("slice")] = prop(lit("integer"), lit("Array slice / 3D depth slice / cubemap face "
+                                                   "(default 0)."));
+    props[lit("sample")] = prop(lit("integer"), lit("Sample index for an MSAA texture (default 0)."));
+    tools.append(toolDef(
+        lit("pick_pixel"),
+        lit("Read the value of a single pixel in a texture at the current event (top-left origin). "
+            "Returns the RGBA value interpreted per the texture's component type."),
+        props, QStringList() << lit("resourceId") << lit("x") << lit("y")));
+  }
+
+  {
+    QJsonObject props;
+    props[lit("resourceId")] = prop(lit("string"), lit("The texture resource id (from "
+                                                       "list_textures)."));
+    props[lit("mip")] = prop(lit("integer"), lit("Mip level (default 0)."));
+    props[lit("slice")] = prop(lit("integer"), lit("Array/3D/cubemap slice (default 0)."));
+    props[lit("sample")] = prop(lit("integer"), lit("Sample index for an MSAA texture (default 0)."));
+    tools.append(toolDef(
+        lit("get_texture_minmax"),
+        lit("Compute the minimum and maximum RGBA values across a texture subresource at the "
+            "current event (useful for inspecting value ranges of render targets / data textures)."),
+        props, QStringList() << lit("resourceId")));
+  }
+
+  {
+    QJsonObject props;
+    props[lit("stage")] = prop(lit("string"), lit("Shader stage: vertex, hull, domain, geometry, "
+                                                  "pixel, or compute."));
+    props[lit("slot")] = prop(lit("integer"), lit("The constant block index (from get_shader / "
+                                                  "get_constant_buffers), default 0."));
+    props[lit("arrayIndex")] = prop(lit("integer"), lit("For an arrayed constant block binding, the "
+                                                        "array element (default 0)."));
+    tools.append(toolDef(
+        lit("get_constant_buffer_contents"),
+        lit("Read the live, decoded values of a constant block bound at a shader stage and event: "
+            "the named, typed variable tree (scalars/vectors/matrices/structs/arrays). Works for "
+            "buffer-backed constant buffers as well as push constants / root constants / uniforms."),
+        props, QStringList() << lit("stage")));
+  }
+
   {
     QJsonObject props = pagingProps(lit("resources"));
     props[lit("type")] = prop(lit("string"), lit("Optional resource type filter (e.g. Texture, "
@@ -2398,6 +2875,14 @@ bool MCPServer::callTool(const QString &name, const QJsonObject &args, QJsonObje
     payload = tool_get_push_constants(m_Ctx, this, isError);
   else if(name == lit("get_root_signature"))
     payload = tool_get_root_signature(m_Ctx, this, isError);
+  else if(name == lit("get_buffer_data"))
+    payload = tool_get_buffer_data(m_Ctx, this, args, isError);
+  else if(name == lit("pick_pixel"))
+    payload = tool_pick_pixel(m_Ctx, this, args, isError);
+  else if(name == lit("get_texture_minmax"))
+    payload = tool_get_texture_minmax(m_Ctx, this, args, isError);
+  else if(name == lit("get_constant_buffer_contents"))
+    payload = tool_get_constant_buffer_contents(m_Ctx, this, args, isError);
   else if(name == lit("list_resources"))
     payload = tool_list_resources(m_Ctx, this, args, isError);
   else if(name == lit("list_textures"))

@@ -60,7 +60,7 @@ good at:
 | Agent transport | **Native MCP** (JSON-RPC over HTTP) | **CLI only** — agent shells out to `rdx.bat` / `bin/rdx`; no MCP transport |
 | What it drives | The **live, already-open** capture in the GUI | Its **own** headless replay session(s) it opens from `.rdc` files |
 | Dependencies | None beyond Qt | Bundles a full Python + `renderdoc.pyd` runtime |
-| Surface area | 32 tools (inspection + process attach/connect/capture) | ~196 `rd.*` tools (read, write, debug, perf, export, remote) |
+| Surface area | 36 tools (inspection + data readback + process attach/connect/capture) | ~196 `rd.*` tools (read, write, debug, perf, export, remote) |
 | Capture source | The open capture; or inject into a running **local** process to make new captures | `rd.capture.open_file` / `open_replay`, incl. remote/Android |
 | Mutation | Navigation (`set_event`); opt-in process injection + capture trigger | Shader edit/replace, resource rename, capture trigger, etc. |
 | Sessions | Single (the open one) | Multiple isolated daemon contexts, warm resume |
@@ -220,11 +220,11 @@ explicitly instead: set `VK_ADD_LAYER_PATH` to this build's dir (plus the `DISAB
 
 ## Reference for current capabilities
 
-The 25 inspection tools are **read-only** except `set_event`, which only changes the navigation
-position. The 7 [process attach & capture](#process-attach--capture) tools are the exception:
-they inject into / connect to and capture from a running process. Resource IDs are exchanged as their string
-form (e.g. `"ResourceId::1234"`) produced by the `list_*` tools and accepted back by
-`get_resource`.
+The 29 inspection and data-readback tools are **read-only** except `set_event`, which only changes
+the navigation position. The 7 [process attach & capture](#process-attach--capture) tools are the
+exception: they inject into / connect to and capture from a running process. Resource IDs are
+exchanged as their string form (e.g. `"ResourceId::1234"`) produced by the `list_*` tools and
+accepted back by `get_resource`.
 
 ### Capture & frame
 
@@ -277,6 +277,18 @@ form (e.g. `"ResourceId::1234"`) produced by the `list_*` tools and accepted bac
 
 `stage` accepts `vertex`/`vs`, `hull`/`tess_control`/`hs`, `domain`/`tess_eval`/`ds`,
 `geometry`/`gs`, `pixel`/`fragment`/`ps`/`fs`, `compute`/`cs`.
+
+### Data readback
+
+Unlike everything above (metadata), these return **actual GPU data** for the current event. They
+run on the replay thread.
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `get_buffer_data` | `resourceId` *(required)*, `offset`, `length` | Raw bytes of a buffer as a hex string (length-capped, default 256 / max 65536), plus total buffer size and a `truncated` flag. |
+| `pick_pixel` | `resourceId` *(required)*, `x` *(required)*, `y` *(required)*, `mip`, `slice`, `sample` | The RGBA value of one texture pixel (top-left origin), interpreted per the texture's component type. |
+| `get_texture_minmax` | `resourceId` *(required)*, `mip`, `slice`, `sample` | The minimum and maximum RGBA values across a texture subresource. |
+| `get_constant_buffer_contents` | `stage` *(required)*, `slot`, `arrayIndex` | The live, decoded variable tree of a bound constant block (named, typed scalars/vectors/matrices/structs/arrays). Also covers push constants / root constants / uniforms. |
 
 ### Diagnostics
 
@@ -454,21 +466,21 @@ capture-side capability (process attach + `trigger_capture`). The gaps below are
 roughly by effort/value; the right-hand notes reference the corresponding `rdx-tools`
 capabilities, which prove these are reachable through the same RenderDoc API surface.
 
-### Data readback (highest value, currently absent)
+### Data readback
 
-The single biggest gap is that no tool returns **actual GPU data** — only metadata. An agent
-can see that a texture exists but cannot look at its pixels, nor read a buffer or the
-post-transform vertices.
+A first set of **actual GPU data** reads now exists (these run on the replay thread):
+`get_buffer_data` (raw buffer bytes as hex), `pick_pixel` (one texture pixel), `get_texture_minmax`
+(value range over a subresource) and `get_constant_buffer_contents` (the live, decoded constant
+block variable tree — also push constants / root constants / uniforms).
 
-- **Texture contents & analysis** — pixel values, region/subresource readback, min/max,
-  histogram, per-pixel history, thumbnails, overlays. *(cf. `rd.texture.*`)*
-- **Buffer contents** — raw and structured (format-decoded) reads, pattern search.
-  *(cf. `rd.buffer.*`)*
+What is still missing here:
+
+- **Texture contents & analysis** — full region/subresource pixel readback (only single-pixel and
+  min/max so far), histogram, per-pixel history, thumbnails, overlays. *(cf. `rd.texture.*`)*
+- **Buffer contents** — structured (format-decoded) reads and pattern search; `get_buffer_data`
+  currently returns only raw bytes. *(cf. `rd.buffer.*`)*
 - **Mesh / geometry** — post-VS and post-GS vertex data, decoded vertex/index buffers, the
   drawcall mesh config used by the Mesh Viewer. *(cf. `rd.mesh.*`)*
-- **Constant buffer contents** — `get_shader` and `get_constant_buffers` list constant *blocks*,
-  their sizes and the bound buffer/range, but not the live values.
-  *(cf. `rd.shader.get_constant_buffer_contents`)*
 
 ### Deeper pipeline state
 
