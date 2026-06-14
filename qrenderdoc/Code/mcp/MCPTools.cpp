@@ -2530,6 +2530,320 @@ static QJsonObject tool_get_postvs_data(ICaptureContext &ctx, QObject *anchor,
   return o;
 }
 
+// One decoded post-VS/GS output element (a single varying), derived from the shader's output
+// signature exactly as the Mesh Viewer's ConfigureColumnsForShader does.
+struct PostVSColumn
+{
+  QString name;
+  uint32_t compCount = 0;
+  uint32_t compByteWidth = 0;    // promoted to >= 4 bytes, matching the dumped post-VS layout
+  CompType compType = CompType::Float;
+  uint32_t byteOffset = 0;
+  bool isPosition = false;
+  bool perPrim = false;
+};
+
+static QJsonObject tool_get_postvs_outputs(ICaptureContext &ctx, QObject *anchor,
+                                           const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  // map the requested stage to the post-transform mesh output stage
+  const QString stageStr = args.value(lit("stage")).toString().toLower();
+  MeshDataStage meshStage = MeshDataStage::VSOut;
+  if(stageStr.isEmpty() || stageStr == lit("vsout") || stageStr == lit("vs") ||
+     stageStr == lit("vertex") || stageStr == lit("out"))
+    meshStage = MeshDataStage::VSOut;
+  else if(stageStr == lit("gsout") || stageStr == lit("gs") || stageStr == lit("geometry") ||
+          stageStr == lit("ds") || stageStr == lit("domain") || stageStr == lit("tess_eval"))
+    meshStage = MeshDataStage::GSOut;
+  else
+  {
+    isError = true;
+    return errorObj(lit("Invalid 'stage'. Use 'vsout' (vertex shader output) or 'gsout' "
+                        "(geometry/tessellation output)."));
+  }
+
+  const uint32_t instance = (uint32_t)args.value(lit("instance")).toInt(0);
+  const uint32_t view = (uint32_t)args.value(lit("view")).toInt(0);
+  uint32_t offset = (uint32_t)args.value(lit("offset")).toInt(0);
+  int count = args.value(lit("count")).toInt(32);
+  if(count < 1)
+    count = 1;
+  if(count > 1024)
+    count = 1024;
+
+  // Resolve the output layout from the shader reflection on the UI thread (cached pipeline state),
+  // mirroring BufferViewer::ConfigureColumnsForShader exactly.
+  bool isDraw = false, haveRefl = false;
+  uint32_t eid = 0;
+  int32_t streamSelect = 0;
+  uint32_t reflVertexStride = 0;
+  QString reflStage, shaderName;
+  std::vector<PostVSColumn> cols;
+  GUIInvoke::blockcall(anchor, [&]() {
+    eid = ctx.CurEvent();
+    const ActionDescription *a = ctx.CurAction();
+    isDraw = a && (a->flags & (ActionFlags::Drawcall | ActionFlags::MeshDispatch));
+    if(!isDraw)
+      return;
+
+    const PipeState &pipe = ctx.CurPipelineState();
+    const ShaderReflection *refl = NULL;
+    if(meshStage == MeshDataStage::VSOut)
+    {
+      refl = pipe.GetShaderReflection(ShaderStage::Vertex);
+      reflStage = lit("vertex");
+      streamSelect = 0;
+    }
+    else
+    {
+      refl = pipe.GetShaderReflection(ShaderStage::Geometry);
+      reflStage = lit("geometry");
+      if(refl == NULL)
+      {
+        refl = pipe.GetShaderReflection(ShaderStage::Domain);
+        reflStage = lit("domain");
+      }
+      streamSelect = pipe.GetRasterizedStream();
+      if(streamSelect < 0)
+        streamSelect = 0;
+    }
+
+    if(refl == NULL)
+      return;
+    haveRefl = true;
+    shaderName = qs(ctx.GetResourceName(refl->resourceId));
+
+    int posidx = -1, i = 0;
+    for(const SigParameter &sig : refl->outputSignature)
+    {
+      if(sig.stream != (uint32_t)streamSelect)
+        continue;
+      if(sig.systemValue == ShaderBuiltin::OutputIndices)
+        continue;
+
+      PostVSColumn c;
+      c.name = !sig.varName.isEmpty() ? qs(sig.varName) : qs(sig.semanticIdxName);
+      c.compCount = sig.compCount;
+      c.compByteWidth = qMax<uint32_t>(sizeof(float), VarTypeByteSize(sig.varType));
+      c.compType = VarTypeCompType(sig.varType);
+      c.isPosition = (sig.systemValue == ShaderBuiltin::Position);
+      c.perPrim = sig.perPrimitiveRate;
+      if(c.isPosition)
+        posidx = i;
+      cols.push_back(c);
+      i++;
+    }
+
+    // shift the position attribute to first, keeping the rest in order (as the Mesh Viewer does)
+    if(posidx > 0)
+    {
+      PostVSColumn p = cols[posidx];
+      cols.erase(cols.begin() + posidx);
+      cols.insert(cols.begin(), p);
+    }
+
+    // assign interleaved byte offsets; VK VS-out data is aligned, everything else tightly packed
+    const bool aligned = pipe.HasAlignedPostVSData(meshStage);
+    uint32_t perVert = 0, perPrim = 0;
+    for(PostVSColumn &c : cols)
+    {
+      const uint32_t numComps = c.compCount;
+      const uint32_t elemSize = c.compByteWidth > 4 ? 8U : 4U;
+      uint32_t &off = c.perPrim ? perPrim : perVert;
+      if(aligned)
+      {
+        if(numComps == 2)
+          off = (off + (2U * elemSize - 1)) / (2U * elemSize) * (2U * elemSize);
+        else if(numComps > 2)
+          off = (off + (4U * elemSize - 1)) / (4U * elemSize) * (4U * elemSize);
+      }
+      c.byteOffset = off;
+      off += numComps * elemSize;
+    }
+    reflVertexStride = perVert;
+  });
+
+  if(!isDraw)
+  {
+    isError = true;
+    return errorObj(lit("The current event is not a drawcall; navigate to a draw with set_event "
+                        "first."));
+  }
+  if(!haveRefl)
+  {
+    isError = true;
+    return errorObj(lit("No shader/output signature available for this stage at the current event "
+                        "(e.g. 'gsout' with no geometry/tessellation/mesh stage)."));
+  }
+
+  QJsonObject o;
+  // fetch + buffer reads + decode all happen on the replay thread in one hop
+  ctx.Replay().BlockInvoke([&](IReplayController *r) {
+    const MeshFormat mf = r->GetPostVSData(instance, view, meshStage);
+
+    o[lit("eventId")] = (qint64)eid;
+    o[lit("stage")] = (meshStage == MeshDataStage::VSOut) ? lit("vsout") : lit("gsout");
+    o[lit("reflectionStage")] = reflStage;
+    o[lit("shader")] = shaderName;
+    o[lit("topology")] = ToQStr(mf.topology);
+    o[lit("numIndices")] = (qint64)mf.numIndices;
+    o[lit("vertexByteStride")] = (qint64)mf.vertexByteStride;
+    o[lit("reflectedVertexStride")] = (qint64)reflVertexStride;
+    o[lit("baseVertex")] = mf.baseVertex;
+    o[lit("instanced")] = mf.instanced;
+    if(meshStage == MeshDataStage::GSOut)
+      o[lit("rasterizedStream")] = streamSelect;
+    const bool indexed = (mf.indexResourceId != ResourceId() && mf.indexByteStride > 0);
+    o[lit("indexed")] = indexed;
+    if(!mf.status.empty())
+      o[lit("status")] = qs(mf.status);
+
+    // describe the decoded layout so the consumer can interpret 'values'
+    QJsonArray colsJson;
+    for(const PostVSColumn &c : cols)
+    {
+      QJsonObject cj;
+      cj[lit("name")] = c.name;
+      cj[lit("components")] = (int)c.compCount;
+      cj[lit("byteOffset")] = (qint64)c.byteOffset;
+      cj[lit("byteWidth")] = (qint64)c.compByteWidth;
+      cj[lit("type")] = ToQStr(c.compType);
+      if(c.isPosition)
+        cj[lit("position")] = true;
+      if(c.perPrim)
+        cj[lit("perPrimitive")] = true;
+      colsJson.append(cj);
+    }
+    o[lit("outputs")] = colsJson;
+
+    if(mf.numIndices == 0 || mf.vertexResourceId == ResourceId() || mf.vertexByteStride == 0)
+    {
+      o[lit("offset")] = (qint64)offset;
+      o[lit("returned")] = 0;
+      o[lit("vertices")] = QJsonArray();
+      o[lit("note")] = lit("No post-transform vertex output for this stage at this event.");
+      return;
+    }
+
+    if(offset > mf.numIndices)
+      offset = mf.numIndices;
+    uint32_t rows = (uint32_t)count;
+    if(rows > mf.numIndices - offset)
+      rows = mf.numIndices - offset;
+
+    // read the index window in one go (indexed draws only)
+    bytebuf idxData;
+    if(indexed)
+      idxData = r->GetBufferData(mf.indexResourceId,
+                                 mf.indexByteOffset + (uint64_t)offset * mf.indexByteStride,
+                                 (uint64_t)rows * mf.indexByteStride);
+
+    // for non-indexed output the vertices are contiguous, so read the whole window once
+    bytebuf vtxBlock;
+    if(!indexed)
+      vtxBlock = r->GetBufferData(mf.vertexResourceId,
+                                  mf.vertexByteOffset + (uint64_t)offset * mf.vertexByteStride,
+                                  (uint64_t)rows * mf.vertexByteStride);
+
+    QJsonArray verts;
+    for(uint32_t i = 0; i < rows; i++)
+    {
+      QJsonObject ve;
+      ve[lit("row")] = (qint64)(offset + i);
+
+      uint32_t idx = offset + i;
+      const byte *vp = NULL;
+      bytebuf vtxOne;
+
+      if(indexed)
+      {
+        uint32_t rawIdx = 0;
+        const byte *ip = idxData.data() + (size_t)i * mf.indexByteStride;
+        if(ip + mf.indexByteStride <= idxData.end())
+        {
+          if(mf.indexByteStride == 4)
+            memcpy(&rawIdx, ip, 4);
+          else if(mf.indexByteStride == 2)
+          {
+            uint16_t v;
+            memcpy(&v, ip, 2);
+            rawIdx = v;
+          }
+          else
+          {
+            rawIdx = *ip;
+          }
+        }
+
+        bool restart = false;
+        idx = resolvePostVSIndex(rawIdx, mf, restart);
+        ve[lit("index")] = (qint64)idx;
+        if(restart)
+        {
+          ve[lit("restart")] = true;
+          verts.append(ve);
+          continue;
+        }
+
+        vtxOne = r->GetBufferData(mf.vertexResourceId,
+                                  mf.vertexByteOffset + (uint64_t)idx * mf.vertexByteStride,
+                                  mf.vertexByteStride);
+        vp = vtxOne.data();
+        if(vp + mf.vertexByteStride > vtxOne.end())
+          vp = NULL;
+      }
+      else
+      {
+        ve[lit("index")] = (qint64)idx;
+        const size_t boff = (size_t)i * mf.vertexByteStride;
+        if(boff + mf.vertexByteStride <= vtxBlock.size())
+          vp = vtxBlock.data() + boff;
+      }
+
+      if(vp)
+      {
+        QJsonObject vals;
+        for(const PostVSColumn &c : cols)
+        {
+          const uint32_t span = c.compCount * c.compByteWidth;
+          QJsonArray arr;
+          if(c.byteOffset + span <= mf.vertexByteStride)
+          {
+            ResourceFormat fmt;
+            fmt.type = ResourceFormatType::Regular;
+            fmt.compCount = (uint8_t)c.compCount;
+            fmt.compByteWidth = (uint8_t)c.compByteWidth;
+            fmt.compType = c.compType;
+            if(decodeResourceFormatElement(vp + c.byteOffset, fmt, arr))
+            {
+              vals[c.name] = arr;
+              continue;
+            }
+            vals[c.name + lit("Hex")] = QString::fromLatin1(
+                QByteArray((const char *)(vp + c.byteOffset), (int)span).toHex().constData());
+          }
+        }
+        ve[lit("values")] = vals;
+      }
+      verts.append(ve);
+    }
+
+    o[lit("offset")] = (qint64)offset;
+    o[lit("returned")] = verts.size();
+    o[lit("truncated")] = (offset + rows < mf.numIndices);
+    o[lit("vertices")] = verts;
+  });
+
+  return o;
+}
+
 static QJsonObject tool_get_texture_data(ICaptureContext &ctx, QObject *anchor,
                                          const QJsonObject &args, bool &isError)
 {
@@ -5069,7 +5383,33 @@ QJsonArray MCPServer::toolDefinitions()
             "the decoded position stream the shader produced (clip-space SV_Position, in draw "
             "order, resolving the output index buffer), plus topology, output vertex count, stride "
             "and position format. This is the data behind the Mesh Viewer's VS Out / GS Out. Vertex "
-            "count is capped; reports whether the result was truncated."),
+            "count is capped; reports whether the result was truncated. For ALL per-vertex varyings "
+            "(TEXCOORD, NORMAL, COLOR, ...) use get_postvs_outputs instead."),
+        props));
+  }
+
+  {
+    QJsonObject props;
+    props[lit("stage")] = prop(lit("string"), lit("Which post-transform output: 'vsout' (vertex "
+                                                  "shader output, default) or 'gsout' "
+                                                  "(geometry/tessellation output)."));
+    props[lit("instance")] = prop(lit("integer"), lit("Instance to fetch for instanced draws "
+                                                      "(default 0)."));
+    props[lit("view")] = prop(lit("integer"), lit("Multiview view index (default 0)."));
+    props[lit("offset")] = prop(lit("integer"), lit("First output vertex/index to return (default "
+                                                    "0)."));
+    props[lit("count")] = prop(lit("integer"), lit("Number of output vertices to return (default "
+                                                   "32, max 1024)."));
+    tools.append(toolDef(
+        lit("get_postvs_outputs"),
+        lit("Read the FULL per-vertex post-transform output at the current draw - every varying the "
+            "shader produced (SV_Position plus TEXCOORD/NORMAL/COLOR/etc.), not just position. The "
+            "interleaved output layout is derived from the shader's output signature (this is the "
+            "Mesh Viewer's VS Out / GS Out grid). Returns an 'outputs' layout descriptor and, per "
+            "output vertex (in draw order, resolving the output index buffer), a 'values' object "
+            "mapping each output name to its decoded numeric components. Vertex count is capped; "
+            "reports whether the result was truncated. Use get_postvs_data for just the position "
+            "stream."),
         props));
   }
 
@@ -5398,6 +5738,8 @@ bool MCPServer::callTool(const QString &name, const QJsonObject &args, QJsonObje
     payload = tool_decode_buffer(m_Ctx, this, args, isError);
   else if(name == lit("get_postvs_data"))
     payload = tool_get_postvs_data(m_Ctx, this, args, isError);
+  else if(name == lit("get_postvs_outputs"))
+    payload = tool_get_postvs_outputs(m_Ctx, this, args, isError);
   else if(name == lit("get_texture_data"))
     payload = tool_get_texture_data(m_Ctx, this, args, isError);
   else if(name == lit("search_buffer"))

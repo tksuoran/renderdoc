@@ -83,9 +83,11 @@ vertex data), `search_buffer` (byte-pattern / typed-value search), `pick_pixel` 
 `read_texture_region` (a decoded pixel rectangle), `get_texture_data` (raw bytes of a whole
 subresource in one bulk read), `get_texture_minmax`, `get_texture_histogram`, `get_pixel_history`
 (per-fragment modification history of a pixel), `get_constant_buffer_contents` (the live, decoded
-constant-block variable tree — also push constants / root constants / uniforms) and `get_postvs_data`
+constant-block variable tree — also push constants / root constants / uniforms), `get_postvs_data`
 (the post-VS / post-GS mesh output — the decoded clip-space position stream in draw order, behind the
-Mesh Viewer's VS Out / GS Out).
+Mesh Viewer's VS Out / GS Out) and `get_postvs_outputs` (the **full** per-vertex post-VS / post-GS
+output — every varying decoded from the shader's output signature, with the interleaved layout and
+Vulkan post-VS alignment, behind the same Mesh Viewer grid).
 
 Shader workflow: `get_shader_source` returns the high-level source (when the capture embeds debug
 info) plus entry point, compile flags, debuggability and per-stage shader messages. `debug_vertex`,
