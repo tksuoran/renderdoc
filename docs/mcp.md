@@ -60,7 +60,7 @@ good at:
 | Agent transport | **Native MCP** (JSON-RPC over HTTP) | **CLI only** — agent shells out to `rdx.bat` / `bin/rdx`; no MCP transport |
 | What it drives | The **live, already-open** capture in the GUI | Its **own** headless replay session(s) it opens from `.rdc` files |
 | Dependencies | None beyond Qt | Bundles a full Python + `renderdoc.pyd` runtime |
-| Surface area | 40 tools (inspection + data readback + process attach/connect/capture) | ~196 `rd.*` tools (read, write, debug, perf, export, remote) |
+| Surface area | 44 tools (inspection + data readback + process attach/connect/capture) | ~196 `rd.*` tools (read, write, debug, perf, export, remote) |
 | Capture source | The open capture; or inject into a running **local** process to make new captures | `rd.capture.open_file` / `open_replay`, incl. remote/Android |
 | Mutation | Navigation (`set_event`); opt-in process injection + capture trigger | Shader edit/replace, resource rename, capture trigger, etc. |
 | Sessions | Single (the open one) | Multiple isolated daemon contexts, warm resume |
@@ -220,11 +220,12 @@ explicitly instead: set `VK_ADD_LAYER_PATH` to this build's dir (plus the `DISAB
 
 ## Reference for current capabilities
 
-The 33 inspection and data-readback tools are **read-only** except `set_event`, which only changes
-the navigation position. The 7 [process attach & capture](#process-attach--capture) tools are the
-exception: they inject into / connect to and capture from a running process. Resource IDs are
-exchanged as their string form (e.g. `"ResourceId::1234"`) produced by the `list_*` tools and
-accepted back by `get_resource`.
+The 37 inspection and data-readback tools are **read-only** except `set_event`, which only changes
+the navigation position (and `diff_pipeline_state`, which navigates internally to sample two events
+then restores the original position). The 7 [process attach & capture](#process-attach--capture)
+tools are the exception: they inject into / connect to and capture from a running process. Resource
+IDs are exchanged as their string form (e.g. `"ResourceId::1234"`) produced by the `list_*` tools
+and accepted back by `get_resource`.
 
 ### Capture & frame
 
@@ -241,12 +242,15 @@ accepted back by `get_resource`.
 |---|---|---|
 | `get_action_tree` | `offset`, `limit` | The action/event tree (draws, dispatches, markers) flattened to a paginated, depth-annotated list: event ID, action ID, name, depth, flags, index/instance counts, child count. |
 | `set_event` | `eventId` *(required)* | Navigates the **live UI** to the event so subsequent queries reflect it; returns the resolved current event and action name. |
+| `get_event_details` | `eventId` | Full detail for one action/event (defaults to the current event): name, flags, parent/previous/next event ids, marker colour, draw parameters (indexed/instanced/indirect, index & vertex offsets, counts), dispatch dimensions, copy/resolve source & destination, colour/depth outputs, child event ids, and the per-event API-call list (structured-file chunk names). |
+| `search_actions` | `query`, `flags`, `offset`, `limit` | Server-side search of the whole action tree by name substring (`query`) and/or action-type `flags` (drawcall, dispatch, meshdispatch, dispatchray, clear, copy, resolve, genmips, present, marker, indexed, instanced, indirect, multiaction, passboundary). Returns matches as a flattened, paginated, depth-annotated list (same shape as `get_action_tree`). |
 
 ### Pipeline state
 
 | Tool | Arguments | Returns |
 |---|---|---|
 | `get_pipeline_state` | — | Summary at the current event: bound shader per stage (id, name, entry point), primitive topology, render targets (resource + format), and depth target. |
+| `diff_pipeline_state` | `eventA` *(required)*, `eventB` *(required)* | Difference of the pipeline-state summary (bound shaders per stage, topology, render targets, depth target) between two events: the fields that changed, each with its value at `eventA` and `eventB` (null where unbound). Navigates the live UI internally to sample each event, then restores the original event. |
 | `get_vertex_input` | — | Vertex-input stage detail: topology, rasterized stream, primitive-restart, input attributes (name, slot, byte offset, format, used flag), bound vertex buffers (id/offset/stride/size) and the index buffer. |
 | `get_viewports_scissors` | — | The active viewports and scissor rectangles (x/y/width/height, depth range, enabled). |
 | `get_rasterizer_state` | — | Common rasterizer state: fill mode, cull mode, front-face winding. |
@@ -267,6 +271,7 @@ accepted back by `get_resource`.
 | `list_textures` | `offset`, `limit` | Textures with dimensions, format, mip/array/sample counts, byte size. |
 | `list_buffers` | `offset`, `limit` | Buffers with byte length, creation flags, GPU address. |
 | `get_resource` | `id` *(required)* | Full detail for one resource: name, type, auto-generated-name flag, derived/parent resources, and texture- or buffer-specific fields. |
+| `get_resource_usage` | `resourceId` *(required)*, `offset`, `limit` | The events where a resource (texture or buffer) is read or written across the frame: per event the event id, the usage kind (e.g. vertex buffer, PS resource, colour target, copy source) and the action name. Paginated. |
 
 ### Shaders
 
@@ -515,11 +520,20 @@ What is still missing here:
 
 ### Richer event/action queries
 
-- Action *details* for a single event, drawcall children, parent/marker chains, pass lists,
-  per-event API call lists, callstacks, resource usage at an event, and **pipeline-state diff
-  between two events**. *(cf. `rd.event.*`)*
-- Server-side **search** of the action tree (currently the agent must page through
-  `get_action_tree` and filter client-side). *(cf. `rd.event.search_actions`)*
+This area is now largely covered. `get_event_details` returns the full `ActionDescription` for a
+single event — flags, parent/previous/next event ids, marker colour, draw parameters
+(indexed/instanced/indirect, index & vertex offsets, counts), dispatch dimensions, copy/resolve
+source & destination, colour/depth outputs, child event ids, and the per-event API-call list (the
+structured-file chunk names). `search_actions` does a server-side name-substring / action-type-flag
+search over the whole tree (previously the agent had to page `get_action_tree` and filter
+client-side). `get_resource_usage` lists where a resource is read/written across the frame
+(`IReplayController::GetUsage`), with the usage kind and action name per event.
+`diff_pipeline_state` reports the pipeline-state summary differences between two events.
+
+What is still missing here:
+
+- **Pass lists** (grouping actions into render passes) and per-event **callstacks** are not yet
+  surfaced. *(cf. `rd.event.*`)*
 
 ### Shader workflow
 

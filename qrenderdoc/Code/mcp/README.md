@@ -50,11 +50,21 @@ subsequent state queries are consistent (RenderDoc has a single shared replay co
 
 Read-only inspection of the open capture:
 `list_captures`, `get_capture_info`, `get_frame_info`, `get_api_properties`,
-`get_action_tree` (paginated), `set_event`, `get_pipeline_state`, `get_vertex_input`,
+`get_action_tree` (paginated), `set_event`, `get_event_details`, `search_actions`,
+`get_resource_usage`, `diff_pipeline_state`, `get_pipeline_state`, `get_vertex_input`,
 `get_viewports_scissors`, `get_rasterizer_state`, `get_blend_state`, `get_depth_stencil_state`,
 `get_resource_bindings`, `get_constant_buffers`, `get_multisample_state`, `get_resource_states`,
 `get_push_constants`, `get_root_signature`, `list_resources`, `list_textures`, `list_buffers`,
 `get_resource`, `get_shader`, `disassemble_shader`, `get_debug_messages`.
+
+Richer event/action queries dig deeper into the action tree than `get_action_tree`:
+`get_event_details` (a single event's full `ActionDescription` — flags, parent/prev/next, marker
+colour, draw/dispatch/copy parameters, outputs, child event ids and the per-event API-call list),
+`search_actions` (server-side name-substring / action-type-flag search over the whole tree),
+`get_resource_usage` (the events where a resource is read/written, with usage kind and action name,
+via `IReplayController::GetUsage` on the replay thread) and `diff_pipeline_state` (the pipeline-state
+summary differences between two events — it navigates the live UI internally to sample each, then
+restores the original event).
 
 The `get_*` pipeline-state tools beyond `get_pipeline_state` expose the per-stage detail of the
 Pipeline State viewer tabs as **metadata only** — ids, slots, formats and sizes, never GPU data

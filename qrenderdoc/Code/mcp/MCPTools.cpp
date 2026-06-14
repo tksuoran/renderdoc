@@ -32,6 +32,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QMap>
 #include <QStringList>
 #include "Code/Interface/QRDInterface.h"
 #include "Code/QRDUtils.h"
@@ -2635,6 +2636,505 @@ static QJsonObject tool_get_debug_messages(ICaptureContext &ctx, QObject *anchor
 }
 
 /////////////////////////////////////////////////////////////////////////////////////////////
+// richer event / action queries
+//
+// These dig deeper into the action/event tree than get_action_tree / set_event: the full
+// ActionDescription detail for a single event (get_event_details), a server-side search over the
+// tree (search_actions), where a resource is read/written across the frame (get_resource_usage),
+// and a pipeline-state summary diff between two events (diff_pipeline_state). All read-only;
+// diff_pipeline_state navigates the live UI internally but restores the original event before
+// returning. Action-tree data is cached on the UI thread; GetUsage is a replay-thread query.
+
+// Append a 3-component dispatch/draw dimension as a JSON array, only if any component is non-zero.
+static void appendDim3(QJsonObject &o, const QString &key, const rdcfixedarray<uint32_t, 3> &d)
+{
+  if(d[0] == 0 && d[1] == 0 && d[2] == 0)
+    return;
+  QJsonArray a;
+  a.append((qint64)d[0]);
+  a.append((qint64)d[1]);
+  a.append((qint64)d[2]);
+  o[key] = a;
+}
+
+static QJsonObject tool_get_event_details(ICaptureContext &ctx, QObject *anchor,
+                                          const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  // default to the current event when no eventId is given
+  const bool haveArg = args.contains(lit("eventId"));
+  const uint32_t reqEid = (uint32_t)args.value(lit("eventId")).toDouble();
+
+  QJsonObject o;
+  bool found = false;
+  GUIInvoke::blockcall(anchor, [&]() {
+    const uint32_t eid = haveArg ? reqEid : ctx.CurEvent();
+    const ActionDescription *a = ctx.GetAction(eid);
+    if(!a)
+      return;
+    found = true;
+
+    const SDFile &sdfile = ctx.GetStructuredFile();
+
+    o[lit("eventId")] = (qint64)a->eventId;
+    o[lit("actionId")] = (qint64)a->actionId;
+    o[lit("name")] = qs(a->GetName(sdfile));
+    o[lit("flags")] = ToQStr(a->flags);
+
+    if(a->parent)
+    {
+      QJsonObject p;
+      p[lit("eventId")] = (qint64)a->parent->eventId;
+      p[lit("name")] = qs(a->parent->GetName(sdfile));
+      o[lit("parent")] = p;
+    }
+    if(a->previous)
+      o[lit("previousEventId")] = (qint64)a->previous->eventId;
+    if(a->next)
+      o[lit("nextEventId")] = (qint64)a->next->eventId;
+
+    // markers carry a colour
+    if(a->flags & (ActionFlags::SetMarker | ActionFlags::PushMarker))
+    {
+      QJsonArray col;
+      col.append(a->markerColor.x);
+      col.append(a->markerColor.y);
+      col.append(a->markerColor.z);
+      col.append(a->markerColor.w);
+      o[lit("markerColor")] = col;
+    }
+
+    // draw parameters
+    if(a->flags & (ActionFlags::Drawcall | ActionFlags::MeshDispatch | ActionFlags::DispatchRay))
+    {
+      if(a->numIndices > 0)
+        o[lit("numIndices")] = (qint64)a->numIndices;
+      if(a->numInstances > 0)
+        o[lit("numInstances")] = (qint64)a->numInstances;
+      if(a->flags & ActionFlags::Indexed)
+      {
+        o[lit("indexed")] = true;
+        o[lit("baseVertex")] = a->baseVertex;
+        o[lit("indexOffset")] = (qint64)a->indexOffset;
+      }
+      else
+      {
+        o[lit("vertexOffset")] = (qint64)a->vertexOffset;
+      }
+      if(a->flags & ActionFlags::Instanced)
+        o[lit("instanceOffset")] = (qint64)a->instanceOffset;
+      if(a->flags & ActionFlags::Indirect)
+        o[lit("indirect")] = true;
+    }
+
+    // dispatch parameters
+    if(a->flags & ActionFlags::Dispatch)
+    {
+      appendDim3(o, lit("dispatchDimension"), a->dispatchDimension);
+      appendDim3(o, lit("dispatchThreadsDimension"), a->dispatchThreadsDimension);
+      appendDim3(o, lit("dispatchBase"), a->dispatchBase);
+    }
+
+    // copy / resolve / blit source & destination
+    if(a->copySource != ResourceId())
+    {
+      o[lit("copySource")] = resIdStr(a->copySource);
+      o[lit("copySourceName")] = qs(ctx.GetResourceName(a->copySource));
+    }
+    if(a->copyDestination != ResourceId())
+    {
+      o[lit("copyDestination")] = resIdStr(a->copyDestination);
+      o[lit("copyDestinationName")] = qs(ctx.GetResourceName(a->copyDestination));
+    }
+
+    // colour/depth outputs (coarse pass bucketing)
+    QJsonArray outs;
+    for(ResourceId out : a->outputs)
+    {
+      if(out != ResourceId())
+        outs.append(resIdStr(out));
+    }
+    if(!outs.isEmpty())
+      o[lit("colorOutputs")] = outs;
+    if(a->depthOut != ResourceId())
+      o[lit("depthOutput")] = resIdStr(a->depthOut);
+
+    // child actions (eventIds only - use get_event_details / get_action_tree for each child's detail)
+    o[lit("childCount")] = a->children.count();
+    if(!a->children.empty())
+    {
+      QJsonArray kids;
+      const int kidCap = 1000;
+      for(const ActionDescription &c : a->children)
+      {
+        if(kids.size() >= kidCap)
+          break;
+        kids.append((qint64)c.eventId);
+      }
+      o[lit("childEventIds")] = kids;
+    }
+
+    // the API calls (structured-file chunks) recorded for this event
+    QJsonArray calls;
+    const int apiCallCap = 500;
+    bool truncated = false;
+    for(const APIEvent &ev : a->events)
+    {
+      if(calls.size() >= apiCallCap)
+      {
+        truncated = true;
+        break;
+      }
+      QJsonObject c;
+      c[lit("eventId")] = (qint64)ev.eventId;
+      if(ev.chunkIndex != APIEvent::NoChunk && ev.chunkIndex < sdfile.chunks.size())
+        c[lit("name")] = qs(sdfile.chunks[ev.chunkIndex]->name) + lit("()");
+      calls.append(c);
+    }
+    o[lit("apiCallCount")] = a->events.count();
+    if(truncated)
+      o[lit("apiCallsTruncated")] = true;
+    o[lit("apiCalls")] = calls;
+  });
+
+  if(!found)
+  {
+    isError = true;
+    return errorObj(lit("No action/event found with that eventId (use get_action_tree to find "
+                        "valid event IDs)."));
+  }
+  return o;
+}
+
+// Parse a single action-type/flag filter token (case-insensitive) into an ActionFlags mask used by
+// search_actions. Returns false for an unrecognised token.
+static bool parseActionFlag(const QString &s, ActionFlags &out)
+{
+  const QString l = s.toLower();
+  if(l == lit("drawcall") || l == lit("draw"))
+    out = ActionFlags::Drawcall;
+  else if(l == lit("dispatch") || l == lit("compute"))
+    out = ActionFlags::Dispatch;
+  else if(l == lit("meshdispatch"))
+    out = ActionFlags::MeshDispatch;
+  else if(l == lit("dispatchray") || l == lit("raytrace"))
+    out = ActionFlags::DispatchRay;
+  else if(l == lit("clear"))
+    out = ActionFlags::Clear;
+  else if(l == lit("copy"))
+    out = ActionFlags::Copy;
+  else if(l == lit("resolve"))
+    out = ActionFlags::Resolve;
+  else if(l == lit("genmips"))
+    out = ActionFlags::GenMips;
+  else if(l == lit("present"))
+    out = ActionFlags::Present;
+  else if(l == lit("marker"))
+    out = ActionFlags::SetMarker | ActionFlags::PushMarker;
+  else if(l == lit("indexed"))
+    out = ActionFlags::Indexed;
+  else if(l == lit("instanced"))
+    out = ActionFlags::Instanced;
+  else if(l == lit("indirect"))
+    out = ActionFlags::Indirect;
+  else if(l == lit("multiaction"))
+    out = ActionFlags::MultiAction;
+  else if(l == lit("passboundary"))
+    out = ActionFlags::PassBoundary;
+  else
+    return false;
+  return true;
+}
+
+// Recursively walk the action tree, emitting actions whose name contains 'query' (if non-empty) and
+// whose flags intersect 'flagMask' (if hasFlags). 'matched' counts all matches for pagination.
+static void searchActionsWalk(const rdcarray<ActionDescription> &actions, const SDFile &sdfile,
+                              int depth, const QString &query, bool hasFlags, ActionFlags flagMask,
+                              int offset, int limit, int &matched, QJsonArray &out)
+{
+  for(const ActionDescription &a : actions)
+  {
+    const QString name = qs(a.GetName(sdfile));
+    const bool nameOk = query.isEmpty() || name.contains(query, Qt::CaseInsensitive);
+    const bool flagOk = !hasFlags || ((a.flags & flagMask) != ActionFlags::NoFlags);
+    if(nameOk && flagOk)
+    {
+      if(matched >= offset && out.size() < limit)
+      {
+        QJsonObject o;
+        o[lit("eventId")] = (qint64)a.eventId;
+        o[lit("actionId")] = (qint64)a.actionId;
+        o[lit("name")] = name;
+        o[lit("depth")] = depth;
+        o[lit("flags")] = ToQStr(a.flags);
+        if(a.numIndices > 0)
+          o[lit("numIndices")] = (qint64)a.numIndices;
+        if(a.numInstances > 0)
+          o[lit("numInstances")] = (qint64)a.numInstances;
+        o[lit("childCount")] = a.children.count();
+        out.append(o);
+      }
+      matched++;
+    }
+
+    searchActionsWalk(a.children, sdfile, depth + 1, query, hasFlags, flagMask, offset, limit,
+                      matched, out);
+  }
+}
+
+static QJsonObject tool_search_actions(ICaptureContext &ctx, QObject *anchor,
+                                       const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  const QString query = args.value(lit("query")).toString();
+  const QString flagStr = args.value(lit("flags")).toString();
+
+  const bool hasFlags = !flagStr.isEmpty();
+  ActionFlags flagMask = ActionFlags::NoFlags;
+  if(hasFlags && !parseActionFlag(flagStr, flagMask))
+  {
+    isError = true;
+    return errorObj(lit("Invalid 'flags' filter. Use one of: drawcall, dispatch, meshdispatch, "
+                        "dispatchray, clear, copy, resolve, genmips, present, marker, indexed, "
+                        "instanced, indirect, multiaction, passboundary."));
+  }
+
+  if(query.isEmpty() && !hasFlags)
+  {
+    isError = true;
+    return errorObj(lit("Provide 'query' (a name substring) and/or 'flags' (an action-type "
+                        "filter)."));
+  }
+
+  int offset = 0, limit = 0;
+  readPaging(args, 200, offset, limit);
+
+  QJsonObject o;
+  GUIInvoke::blockcall(anchor, [&]() {
+    const rdcarray<ActionDescription> &roots = ctx.CurRootActions();
+    const SDFile &sdfile = ctx.GetStructuredFile();
+
+    QJsonArray matches;
+    int matched = 0;
+    searchActionsWalk(roots, sdfile, 0, query, hasFlags, flagMask, offset, limit, matched, matches);
+
+    if(!query.isEmpty())
+      o[lit("query")] = query;
+    if(hasFlags)
+      o[lit("flags")] = flagStr;
+    o[lit("total")] = matched;
+    o[lit("offset")] = offset;
+    o[lit("limit")] = limit;
+    o[lit("returned")] = matches.size();
+    o[lit("actions")] = matches;
+  });
+  return o;
+}
+
+static QJsonObject tool_get_resource_usage(ICaptureContext &ctx, QObject *anchor,
+                                           const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  const QString idStr = readIdArg(args);
+  if(idStr.isEmpty())
+  {
+    isError = true;
+    return errorObj(lit("Missing required argument 'resourceId' (a resource id from a list_* tool)."));
+  }
+
+  int offset = 0, limit = 0;
+  readPaging(args, 200, offset, limit);
+
+  ResourceId id;
+  bool found = false;
+  GUIInvoke::blockcall(anchor, [&]() {
+    if(resolveResourceId(ctx, idStr, id))
+      found = true;
+  });
+
+  if(!found)
+  {
+    isError = true;
+    return errorObj(lit("No resource found with id ") + idStr);
+  }
+
+  // GetUsage is a replay-controller query - run it on the replay thread
+  rdcarray<EventUsage> usages;
+  ctx.Replay().BlockInvoke([&](IReplayController *r) { usages = r->GetUsage(id); });
+
+  // build the requested page on the UI thread (action names + API-specific usage strings are
+  // cached/UI data)
+  QJsonObject o;
+  GUIInvoke::blockcall(anchor, [&]() {
+    const SDFile &sdfile = ctx.GetStructuredFile();
+    const GraphicsAPI api = ctx.APIProps().pipelineType;
+
+    QJsonArray arr;
+    for(int i = offset; i < usages.count() && arr.size() < limit; i++)
+    {
+      QJsonObject e;
+      e[lit("eventId")] = (qint64)usages[i].eventId;
+      e[lit("usage")] = ToQStr(usages[i].usage, api);
+      const ActionDescription *a = ctx.GetAction(usages[i].eventId);
+      if(a)
+        e[lit("action")] = qs(a->GetName(sdfile));
+      arr.append(e);
+    }
+
+    o[lit("resource")] = idStr;
+    o[lit("resourceName")] = qs(ctx.GetResourceName(id));
+    o[lit("total")] = usages.count();
+    o[lit("offset")] = offset;
+    o[lit("limit")] = limit;
+    o[lit("returned")] = arr.size();
+    o[lit("usages")] = arr;
+  });
+  return o;
+}
+
+// Build a flat field->value summary of the bound pipeline state at the *current* event, used by
+// diff_pipeline_state. Mirrors get_pipeline_state (shaders per stage, topology, render/depth
+// targets) but as comparable strings. Must run on the UI thread.
+static QMap<QString, QString> pipelineSummaryFlat(ICaptureContext &ctx)
+{
+  static const ShaderStage stages[] = {ShaderStage::Vertex,   ShaderStage::Hull,
+                                       ShaderStage::Domain,   ShaderStage::Geometry,
+                                       ShaderStage::Pixel,    ShaderStage::Compute};
+
+  QMap<QString, QString> m;
+  const PipeState &pipe = ctx.CurPipelineState();
+
+  m[lit("topology")] = ToQStr(pipe.GetPrimitiveTopology());
+
+  for(ShaderStage stage : stages)
+  {
+    ResourceId sh = pipe.GetShader(stage);
+    if(sh == ResourceId())
+      continue;
+    QString v = resIdStr(sh) + lit(" (") + qs(ctx.GetResourceName(sh)) + lit(")");
+    const rdcstr entry = pipe.GetShaderEntryPoint(stage);
+    if(!entry.empty())
+      v += lit(" entry=") + qs(entry);
+    m[lit("shader.") + ToQStr(stage)] = v;
+  }
+
+  int slot = 0;
+  for(const Descriptor &d : pipe.GetOutputTargets())
+  {
+    if(d.resource != ResourceId())
+      m[QFormatStr("renderTarget[%1]").arg(slot)] = resIdStr(d.resource) + lit(" (") +
+                                                    qs(ctx.GetResourceName(d.resource)) + lit(") ") +
+                                                    qs(d.format.Name());
+    slot++;
+  }
+
+  const Descriptor depth = pipe.GetDepthTarget();
+  if(depth.resource != ResourceId())
+    m[lit("depthTarget")] = resIdStr(depth.resource) + lit(" (") +
+                            qs(ctx.GetResourceName(depth.resource)) + lit(") ") +
+                            qs(depth.format.Name());
+
+  return m;
+}
+
+static QJsonObject tool_diff_pipeline_state(ICaptureContext &ctx, QObject *anchor,
+                                            const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  if(!args.contains(lit("eventA")) || !args.contains(lit("eventB")))
+  {
+    isError = true;
+    return errorObj(lit("Missing required arguments 'eventA' and 'eventB' (the two event IDs to "
+                        "compare; from get_action_tree)."));
+  }
+
+  const uint32_t eventA = (uint32_t)args.value(lit("eventA")).toDouble();
+  const uint32_t eventB = (uint32_t)args.value(lit("eventB")).toDouble();
+
+  QJsonObject o;
+  bool badEvent = false;
+  GUIInvoke::blockcall(anchor, [&]() {
+    const ActionDescription *last = ctx.GetLastAction();
+    const uint32_t lastEid = last ? last->eventId : 0;
+    if(eventA > lastEid || eventB > lastEid)
+    {
+      badEvent = true;
+      return;
+    }
+
+    const uint32_t original = ctx.CurEvent();
+
+    // snapshot the pipeline summary at each event. SetEventID blocks until the replay completes, so
+    // the pipeline state reflects the requested event by the time it returns.
+    ctx.SetEventID({}, eventA, eventA, true);
+    const QMap<QString, QString> a = pipelineSummaryFlat(ctx);
+
+    ctx.SetEventID({}, eventB, eventB, true);
+    const QMap<QString, QString> b = pipelineSummaryFlat(ctx);
+
+    // restore the navigation position so the diff leaves the live UI where it found it
+    ctx.SetEventID({}, original, original, true);
+
+    QStringList keys = a.keys();
+    for(const QString &k : b.keys())
+      if(!keys.contains(k))
+        keys.append(k);
+    keys.sort();
+
+    QJsonArray changes;
+    for(const QString &k : keys)
+    {
+      const bool inA = a.contains(k);
+      const bool inB = b.contains(k);
+      if(inA && inB && a[k] == b[k])
+        continue;
+      QJsonObject c;
+      c[lit("field")] = k;
+      c[lit("eventA")] = inA ? QJsonValue(a[k]) : QJsonValue(QJsonValue::Null);
+      c[lit("eventB")] = inB ? QJsonValue(b[k]) : QJsonValue(QJsonValue::Null);
+      changes.append(c);
+    }
+
+    o[lit("eventA")] = (qint64)eventA;
+    o[lit("eventB")] = (qint64)eventB;
+    o[lit("changeCount")] = changes.size();
+    o[lit("changes")] = changes;
+  });
+
+  if(badEvent)
+  {
+    isError = true;
+    return errorObj(lit("eventA/eventB out of range for this capture (each must be <= the last "
+                        "event id; see get_action_tree)."));
+  }
+  return o;
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////
 // target enumeration (shared by attach_to_process's already-present check and the connect tools)
 
 struct TargetInfo
@@ -3123,6 +3623,64 @@ QJsonArray MCPServer::toolDefinitions()
         props, QStringList() << lit("eventId")));
   }
 
+  // richer event / action queries
+
+  {
+    QJsonObject props;
+    props[lit("eventId")] = prop(lit("integer"), lit("The event ID to describe (defaults to the "
+                                                     "current event)."));
+    tools.append(toolDef(
+        lit("get_event_details"),
+        lit("Get full detail for a single action/event: name, flags, parent/previous/next event "
+            "ids, marker colour, draw parameters (indexed/instanced/indirect, index & vertex "
+            "offsets, counts), dispatch dimensions, copy/resolve source & destination, colour/depth "
+            "outputs, child event ids, and the list of API calls (structured-file chunks) recorded "
+            "at this event."),
+        props));
+  }
+
+  {
+    QJsonObject props = pagingProps(lit("matching actions"));
+    props[lit("query")] = prop(lit("string"), lit("Case-insensitive substring matched against the "
+                                                  "action name."));
+    props[lit("flags")] = prop(lit("string"), lit("Optional action-type filter: drawcall, "
+                                                  "dispatch, meshdispatch, dispatchray, clear, "
+                                                  "copy, resolve, genmips, present, marker, "
+                                                  "indexed, instanced, indirect, multiaction, "
+                                                  "passboundary."));
+    tools.append(toolDef(
+        lit("search_actions"),
+        lit("Search the whole action/event tree server-side by name substring and/or action-type "
+            "flag, returning matches as a flattened, paginated, depth-annotated list (same shape as "
+            "get_action_tree). Provide 'query' and/or 'flags'."),
+        props));
+  }
+
+  {
+    QJsonObject props = pagingProps(lit("usages"));
+    props[lit("resourceId")] = prop(lit("string"), lit("The resource id to query (from a list_* "
+                                                       "tool)."));
+    tools.append(toolDef(
+        lit("get_resource_usage"),
+        lit("List the events where a resource (texture or buffer) is read or written across the "
+            "frame: per event the event id, the kind of usage (e.g. vertex buffer, PS resource, "
+            "colour target, copy source) and the action name. Paginated."),
+        props, QStringList() << lit("resourceId")));
+  }
+
+  {
+    QJsonObject props;
+    props[lit("eventA")] = prop(lit("integer"), lit("The first event ID to compare."));
+    props[lit("eventB")] = prop(lit("integer"), lit("The second event ID to compare."));
+    tools.append(toolDef(
+        lit("diff_pipeline_state"),
+        lit("Compare the pipeline-state summary (bound shaders per stage, primitive topology, "
+            "render targets and depth target) between two events and report the fields that "
+            "differ, with each field's value at eventA and eventB (null where unbound). Navigates "
+            "the live UI internally to sample each event, then restores the original event."),
+        props, QStringList() << lit("eventA") << lit("eventB")));
+  }
+
   tools.append(toolDef(lit("get_pipeline_state"),
                        lit("Get a summary of the bound pipeline state at the current event: bound "
                            "shaders per stage, primitive topology, render targets and depth target. "
@@ -3511,6 +4069,14 @@ bool MCPServer::callTool(const QString &name, const QJsonObject &args, QJsonObje
     payload = tool_get_action_tree(m_Ctx, this, args, isError);
   else if(name == lit("set_event"))
     payload = tool_set_event(m_Ctx, this, args, isError);
+  else if(name == lit("get_event_details"))
+    payload = tool_get_event_details(m_Ctx, this, args, isError);
+  else if(name == lit("search_actions"))
+    payload = tool_search_actions(m_Ctx, this, args, isError);
+  else if(name == lit("get_resource_usage"))
+    payload = tool_get_resource_usage(m_Ctx, this, args, isError);
+  else if(name == lit("diff_pipeline_state"))
+    payload = tool_diff_pipeline_state(m_Ctx, this, args, isError);
   else if(name == lit("get_pipeline_state"))
     payload = tool_get_pipeline_state(m_Ctx, this, isError);
   else if(name == lit("get_vertex_input"))
