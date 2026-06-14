@@ -34,8 +34,10 @@
 #include <vector>
 #include <QByteArray>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QMap>
@@ -5930,6 +5932,342 @@ static QJsonObject tool_connect_to_target(MCPServer *server, const QJsonObject &
 }
 
 /////////////////////////////////////////////////////////////////////////////////////////////
+// export & artifacts (serialise read-only data to JSON / Markdown files)
+//
+// These compose existing read-only handlers and write the result to disk under the same path
+// policy as save_texture (resolveOutputPath). They do not modify the capture, and the server
+// returns only the written path - the agent presents the file itself (e.g. via SendUserFile).
+
+// Write raw bytes to a file (truncating). Returns false + err on failure.
+static bool writeBytesToFile(const QString &path, const QByteArray &bytes, QString &err)
+{
+  QFile f(path);
+  if(!f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+  {
+    err = lit("Could not open file for writing: ") + QDir::toNativeSeparators(path) + lit(" (") +
+          f.errorString() + lit(")");
+    return false;
+  }
+  const qint64 n = f.write(bytes);
+  f.close();
+  if(n != (qint64)bytes.size())
+  {
+    err = lit("Failed to write all bytes to ") + QDir::toNativeSeparators(path);
+    return false;
+  }
+  return true;
+}
+
+// Write the bytes, verify, and build the standard {path, bytes, format, note} return object.
+static QJsonObject finishFileExport(const QString &outPath, const QByteArray &bytes,
+                                    const QString &ext, bool &isError)
+{
+  QString werr;
+  if(!writeBytesToFile(outPath, bytes, werr))
+  {
+    isError = true;
+    return errorObj(werr);
+  }
+  const QFileInfo fi(outPath);
+  if(!fi.exists() || fi.size() == 0)
+  {
+    isError = true;
+    return errorObj(lit("No non-empty file was produced at ") + QDir::toNativeSeparators(outPath));
+  }
+  QJsonObject o;
+  o[lit("path")] = QDir::toNativeSeparators(outPath);
+  o[lit("bytes")] = (qint64)fi.size();
+  o[lit("format")] = ext;
+  o[lit("note")] = lit("File written to disk. The path is returned to the agent; the MCP server "
+                       "does not surface the file itself - present it to the user with your own "
+                       "file mechanism (e.g. SendUserFile).");
+  return o;
+}
+
+static QJsonObject tool_export_pipeline_state(ICaptureContext &ctx, QObject *anchor,
+                                              const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  uint32_t curEvent = 0;
+  GUIInvoke::blockcall(anchor, [&]() { curEvent = ctx.CurEvent(); });
+
+  // compose the read-only pipeline-state handlers (their own error/supported fields are embedded)
+  bool e = false;
+  QJsonObject ps;
+  ps[lit("eventId")] = (qint64)curEvent;
+  ps[lit("summary")] = tool_get_pipeline_state(ctx, anchor, e);
+  ps[lit("vertexInput")] = tool_get_vertex_input(ctx, anchor, e);
+  ps[lit("viewportsScissors")] = tool_get_viewports_scissors(ctx, anchor, e);
+  ps[lit("rasterizer")] = tool_get_rasterizer_state(ctx, anchor, e);
+  ps[lit("blend")] = tool_get_blend_state(ctx, anchor, e);
+  ps[lit("depthStencil")] = tool_get_depth_stencil_state(ctx, anchor, e);
+  ps[lit("multisample")] = tool_get_multisample_state(ctx, anchor, e);
+  ps[lit("pushConstants")] = tool_get_push_constants(ctx, anchor, e);
+  ps[lit("rootSignature")] = tool_get_root_signature(ctx, anchor, e);
+  ps[lit("resourceStates")] = tool_get_resource_states(ctx, anchor, QJsonObject(), e);
+
+  QJsonObject stages;
+  static const char *const stageNames[] = {"vertex",   "hull",  "domain",
+                                           "geometry", "pixel", "compute"};
+  for(const char *const sname : stageNames)
+  {
+    QJsonObject stageArgs;
+    stageArgs[lit("stage")] = QString::fromLatin1(sname);
+    bool se = false;
+    QJsonObject st;
+    st[lit("resourceBindings")] = tool_get_resource_bindings(ctx, anchor, stageArgs, se);
+    se = false;
+    st[lit("constantBuffers")] = tool_get_constant_buffers(ctx, anchor, stageArgs, se);
+    stages[QString::fromLatin1(sname)] = st;
+  }
+  ps[lit("stages")] = stages;
+
+  const QString autoBase = lit("pipeline_state_e") + QString::number(curEvent);
+  QString outPath, perr;
+  if(!resolveOutputPath(args, autoBase, lit("json"), outPath, perr))
+  {
+    isError = true;
+    return errorObj(perr);
+  }
+
+  const QByteArray bytes = QJsonDocument(ps).toJson(QJsonDocument::Indented);
+  QJsonObject o = finishFileExport(outPath, bytes, lit("json"), isError);
+  if(!isError)
+    o[lit("eventId")] = (qint64)curEvent;
+  return o;
+}
+
+// Recursively serialise an action and its children into a nested JSON node, bounded by maxDepth
+// (-1 = unlimited) and a global node budget.
+static QJsonObject actionNodeJson(const ActionDescription &a, const SDFile &sdfile, int depth,
+                                  int maxDepth, int &budget)
+{
+  QJsonObject o;
+  o[lit("eventId")] = (qint64)a.eventId;
+  o[lit("actionId")] = (qint64)a.actionId;
+  o[lit("name")] = qs(a.GetName(sdfile));
+  o[lit("depth")] = depth;
+  o[lit("flags")] = ToQStr(a.flags);
+  if(a.numIndices > 0)
+    o[lit("numIndices")] = (qint64)a.numIndices;
+  if(a.numInstances > 0)
+    o[lit("numInstances")] = (qint64)a.numInstances;
+
+  if(!a.children.empty())
+  {
+    o[lit("childCount")] = a.children.count();
+    if(maxDepth >= 0 && depth >= maxDepth)
+    {
+      o[lit("childrenOmitted")] = true;
+    }
+    else
+    {
+      QJsonArray kids;
+      for(const ActionDescription &c : a.children)
+      {
+        if(budget <= 0)
+        {
+          o[lit("truncated")] = true;
+          break;
+        }
+        budget--;
+        kids.append(actionNodeJson(c, sdfile, depth + 1, maxDepth, budget));
+      }
+      o[lit("children")] = kids;
+    }
+  }
+  return o;
+}
+
+static QJsonObject tool_export_event_tree(ICaptureContext &ctx, QObject *anchor,
+                                          const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  const int maxDepth = args.value(lit("maxDepth")).toInt(-1);
+
+  QJsonObject tree;
+  int totalActions = 0;
+  int nodeBudget = 200000;
+  GUIInvoke::blockcall(anchor, [&]() {
+    const rdcarray<ActionDescription> &roots = ctx.CurRootActions();
+    const SDFile &sdfile = ctx.GetStructuredFile();
+    totalActions = countActions(roots);
+
+    QJsonArray arr;
+    for(const ActionDescription &a : roots)
+    {
+      if(nodeBudget <= 0)
+      {
+        tree[lit("truncated")] = true;
+        break;
+      }
+      nodeBudget--;
+      arr.append(actionNodeJson(a, sdfile, 0, maxDepth, nodeBudget));
+    }
+    tree[lit("totalActions")] = totalActions;
+    tree[lit("maxDepth")] = maxDepth;
+    tree[lit("actions")] = arr;
+  });
+
+  QString outPath, perr;
+  if(!resolveOutputPath(args, lit("event_tree"), lit("json"), outPath, perr))
+  {
+    isError = true;
+    return errorObj(perr);
+  }
+
+  const QByteArray bytes = QJsonDocument(tree).toJson(QJsonDocument::Indented);
+  QJsonObject o = finishFileExport(outPath, bytes, lit("json"), isError);
+  if(!isError)
+    o[lit("totalActions")] = totalActions;
+  return o;
+}
+
+// Recursively collect an event-id -> action-name map for annotating the frame report.
+static void collectActionNames(const rdcarray<ActionDescription> &actions, const SDFile &sdfile,
+                               QMap<uint32_t, QString> &out)
+{
+  for(const ActionDescription &a : actions)
+  {
+    out[a.eventId] = qs(a.GetName(sdfile));
+    collectActionNames(a.children, sdfile, out);
+  }
+}
+
+static QJsonObject tool_export_frame_report(ICaptureContext &ctx, QObject *anchor,
+                                            const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  int topN = args.value(lit("topDraws")).toInt(15);
+  if(topN < 1)
+    topN = 1;
+  if(topN > 200)
+    topN = 200;
+  int maxMessages = args.value(lit("maxMessages")).toInt(50);
+  if(maxMessages < 0)
+    maxMessages = 0;
+  if(maxMessages > 1000)
+    maxMessages = 1000;
+
+  // gather the pieces from existing read-only handlers
+  bool e = false;
+  const QJsonObject capInfo = tool_get_capture_info(ctx, anchor, e);
+
+  QJsonObject ctrArgs;
+  ctrArgs[lit("limit")] = topN;
+  e = false;
+  const QJsonObject counters = tool_sample_counters(ctx, anchor, ctrArgs, e);
+
+  QJsonObject msgArgs;
+  msgArgs[lit("limit")] = maxMessages;
+  e = false;
+  const QJsonObject msgs = tool_get_debug_messages(ctx, anchor, msgArgs, e);
+
+  QMap<uint32_t, QString> actionNames;
+  GUIInvoke::blockcall(
+      anchor, [&]() { collectActionNames(ctx.CurRootActions(), ctx.GetStructuredFile(), actionNames); });
+
+  // assemble the Markdown
+  QString md;
+  md += lit("# RenderDoc frame report\n\n");
+  md += lit("- **Capture:** ") + capInfo.value(lit("filename")).toString() + lit("\n");
+  md += lit("- **API:** ") + capInfo.value(lit("api")).toString() + lit("\n");
+  md += lit("- **Frame:** ") +
+        QString::number((qint64)capInfo.value(lit("frameNumber")).toDouble()) + lit("\n");
+  md += lit("- **Current event:** ") +
+        QString::number((qint64)capInfo.value(lit("currentEventId")).toDouble()) + lit("\n");
+  md += lit("- **Resources:** ") +
+        QString::number((qint64)capInfo.value(lit("textureCount")).toDouble()) + lit(" textures, ") +
+        QString::number((qint64)capInfo.value(lit("bufferCount")).toDouble()) + lit(" buffers\n");
+  md += lit("- **Debug messages:** ") +
+        QString::number((qint64)capInfo.value(lit("debugMessageCount")).toDouble()) + lit("\n");
+
+  md += lit("\n## Slowest draws\n\n");
+  if(counters.contains(lit("note")))
+  {
+    md += counters.value(lit("note")).toString() + lit("\n");
+  }
+  else
+  {
+    const QString primary = counters.value(lit("primaryCounter")).toString();
+    QString unit;
+    for(const QJsonValue &cv : counters.value(lit("counters")).toArray())
+    {
+      const QJsonObject co = cv.toObject();
+      if(co.value(lit("name")).toString() == primary)
+        unit = co.value(lit("unit")).toString();
+    }
+    const bool seconds = (unit == lit("seconds"));
+    const QString valHeader = primary + (seconds ? lit(" (ms)") : QString());
+    md += lit("Ranked by ") + primary + lit(" (most expensive first).\n\n");
+    md += lit("| Event | ") + valHeader + lit(" | Action |\n");
+    md += lit("|---|---|---|\n");
+    for(const QJsonValue &rv : counters.value(lit("rows")).toArray())
+    {
+      const QJsonObject row = rv.toObject();
+      const uint32_t eid = (uint32_t)row.value(lit("eventId")).toDouble();
+      const double v = row.value(lit("values")).toObject().value(primary).toDouble();
+      const QString vstr =
+          seconds ? QString::number(v * 1000.0, 'f', 4) : QString::number(v, 'g', 6);
+      QString name = actionNames.value(eid);
+      name.replace(QLatin1Char('|'), QLatin1Char('/'));    // keep the table intact
+      md += lit("| ") + QString::number(eid) + lit(" | ") + vstr + lit(" | ") + name + lit(" |\n");
+    }
+  }
+
+  md += lit("\n## Validation / debug messages\n\n");
+  const QJsonArray marr = msgs.value(lit("messages")).toArray();
+  const qint64 totalMsgs = (qint64)msgs.value(lit("total")).toDouble();
+  if(marr.isEmpty())
+  {
+    md += lit("None recorded.\n");
+  }
+  else
+  {
+    md += QString::number(totalMsgs) + lit(" message(s) recorded");
+    if((qint64)marr.size() < totalMsgs)
+      md += QFormatStr(" (showing first %1)").arg(marr.size());
+    md += lit(".\n\n");
+    for(const QJsonValue &mv : marr)
+    {
+      const QJsonObject m = mv.toObject();
+      md += lit("- **eid ") + QString::number((qint64)m.value(lit("eventId")).toDouble()) +
+            lit("** [") + m.value(lit("severity")).toString() + lit("/") +
+            m.value(lit("category")).toString() + lit("] ") +
+            m.value(lit("description")).toString() + lit("\n");
+    }
+  }
+
+  QString outPath, perr;
+  if(!resolveOutputPath(args, lit("frame_report"), lit("md"), outPath, perr))
+  {
+    isError = true;
+    return errorObj(perr);
+  }
+
+  QJsonObject o = finishFileExport(outPath, md.toUtf8(), lit("md"), isError);
+  return o;
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////
 // tool catalog
 
 static QJsonObject prop(const QString &type, const QString &desc)
@@ -6442,6 +6780,73 @@ QJsonArray MCPServer::toolDefinitions()
         props, QStringList() << lit("resourceId")));
   }
 
+  {
+    QJsonObject props;
+    props[lit("filename")] = prop(lit("string"), lit("Optional output file name (basename only, no "
+                                                     "path separators) written into "
+                                                     "%TEMP%/renderdoc_mcp. Auto-named if omitted. "
+                                                     "Extension forced to .json."));
+    props[lit("path")] = prop(lit("string"), lit("Optional explicit ABSOLUTE output path (parent "
+                                                 "dir must exist). Overrides 'filename'."));
+    props[lit("overwrite")] = prop(lit("boolean"), lit("Allow replacing an existing file (default "
+                                                       "false)."));
+    tools.append(toolDef(
+        lit("export_pipeline_state"),
+        lit("Export the full pipeline state at the CURRENT event to a JSON file (for diff/archival/"
+            "attaching to a bug): the summary, vertex input, viewports/scissors, rasterizer, blend, "
+            "depth-stencil, multisample, push/root constants and root signature, plus per-stage "
+            "resource bindings and constant-buffer metadata. WRITES A FILE under the same path "
+            "policy as save_texture (temp dir by default, no blind overwrite); returns the path. "
+            "Use set_event first to choose the event."),
+        props));
+  }
+
+  {
+    QJsonObject props;
+    props[lit("maxDepth")] = prop(lit("integer"), lit("Maximum nesting depth to serialise (default "
+                                                      "-1 = unlimited). Deeper children are omitted "
+                                                      "with a childrenOmitted flag."));
+    props[lit("filename")] = prop(lit("string"), lit("Optional output file name (basename only) "
+                                                     "written into %TEMP%/renderdoc_mcp. Auto-named "
+                                                     "if omitted. Extension forced to .json."));
+    props[lit("path")] = prop(lit("string"), lit("Optional explicit ABSOLUTE output path (parent "
+                                                 "dir must exist). Overrides 'filename'."));
+    props[lit("overwrite")] = prop(lit("boolean"), lit("Allow replacing an existing file (default "
+                                                       "false)."));
+    tools.append(toolDef(
+        lit("export_event_tree"),
+        lit("Export the frame's action/event tree to a JSON file as a NESTED tree (each node: "
+            "eventId, actionId, name, flags, index/instance counts, and children). Unlike "
+            "get_action_tree (flattened + paginated) this writes the whole hierarchy in one file "
+            "for archival/diffing. WRITES A FILE under the same path policy as save_texture; returns "
+            "the path. Bounded by maxDepth and a node cap (reports truncation)."),
+        props));
+  }
+
+  {
+    QJsonObject props;
+    props[lit("topDraws")] = prop(lit("integer"), lit("How many slowest draws (by GPU duration) to "
+                                                      "include (default 15, max 200)."));
+    props[lit("maxMessages")] = prop(lit("integer"), lit("How many validation/debug messages to "
+                                                         "include (default 50, max 1000)."));
+    props[lit("filename")] = prop(lit("string"), lit("Optional output file name (basename only) "
+                                                     "written into %TEMP%/renderdoc_mcp. Auto-named "
+                                                     "if omitted. Extension forced to .md."));
+    props[lit("path")] = prop(lit("string"), lit("Optional explicit ABSOLUTE output path (parent "
+                                                 "dir must exist). Overrides 'filename'."));
+    props[lit("overwrite")] = prop(lit("boolean"), lit("Allow replacing an existing file (default "
+                                                       "false)."));
+    tools.append(toolDef(
+        lit("export_frame_report"),
+        lit("Generate a Markdown frame report and write it to a file - a human-readable summary an "
+            "agent can attach to a bug. Composes capture info (file, API, frame, resource counts), "
+            "the slowest draws by GPU duration (one FetchCounters pass, annotated with action "
+            "names), and the validation/debug messages. WRITES A FILE under the same path policy as "
+            "save_texture; returns the path. Note: sampling counters re-runs the frame, so GPU "
+            "durations vary slightly run to run."),
+        props));
+  }
+
   tools.append(toolDef(
       lit("list_counters"),
       lit("List the GPU performance counters available for this capture/replay (e.g. GPU duration, "
@@ -6787,6 +7192,12 @@ bool MCPServer::callTool(const QString &name, const QJsonObject &args, QJsonObje
     payload = tool_get_texture_stats(m_Ctx, this, args, isError);
   else if(name == lit("save_texture"))
     payload = tool_save_texture(m_Ctx, this, args, isError);
+  else if(name == lit("export_pipeline_state"))
+    payload = tool_export_pipeline_state(m_Ctx, this, args, isError);
+  else if(name == lit("export_event_tree"))
+    payload = tool_export_event_tree(m_Ctx, this, args, isError);
+  else if(name == lit("export_frame_report"))
+    payload = tool_export_frame_report(m_Ctx, this, args, isError);
   else if(name == lit("list_counters"))
     payload = tool_list_counters(m_Ctx, this, isError);
   else if(name == lit("sample_counters"))

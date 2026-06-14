@@ -103,14 +103,18 @@ name, category, unit, result type); `sample_counters` runs one `FetchCounters` p
 per-event values (defaulting to GPU duration), sorted most-expensive-first - the direct way to find
 the slowest draws/dispatches. Results are capped and bounded by an optional event-id range.
 
-Export & artifacts (the only tool that **writes a file**): `save_texture` encodes one texture
+Export & artifacts (the only tools that **write files**): `save_texture` encodes one texture
 subresource to an image file via `IReplayController::SaveTexture` (PNG / JPG / BMP / TGA / HDR / EXR /
-DDS) and returns the path. It does **not** modify the capture, and the server does not surface the
-file itself — it returns the path for the agent to present (e.g. via `SendUserFile`). File-writing is
-gated by a conservative path policy: by default it writes into `%TEMP%/renderdoc_mcp/` (created if
-missing); an optional `filename` must be a bare basename (no separators / drive / `..`); an optional
-absolute `path` escape hatch is allowed only if its parent directory already exists; and an existing
-file is never overwritten unless `overwrite: true`. The extension is forced to match the format.
+DDS); `export_pipeline_state` serialises the full pipeline state at the current event to JSON;
+`export_event_tree` serialises the frame's action tree to nested JSON; and `export_frame_report`
+composes capture info, the slowest draws (one `FetchCounters` pass) and the validation log into a
+Markdown report. None modify the capture, and the server does not surface the file itself — each
+returns the path for the agent to present (e.g. via `SendUserFile`). File-writing is gated by a
+shared, conservative path policy (`resolveOutputPath`): by default it writes into
+`%TEMP%/renderdoc_mcp/` (created if missing); an optional `filename` must be a bare basename (no
+separators / drive / `..`); an optional absolute `path` escape hatch is allowed only if its parent
+directory already exists; and an existing file is never overwritten unless `overwrite: true`. The
+extension is forced to match the format.
 
 Process attach / connect / capture (capture side): `list_processes`, `attach_to_process`,
 `list_targets`, `connect_to_target`, `get_attach_status`, `trigger_capture`, `detach_process`.
