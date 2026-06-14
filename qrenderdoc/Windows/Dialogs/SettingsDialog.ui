@@ -675,6 +675,74 @@ After interop is enabled you will need to reload any capture.</string>
          </layout>
         </widget>
        </item>
+       <item>
+        <widget class="QGroupBox" name="mcpGroupBox">
+         <property name="title">
+          <string>MCP Server (AI Tools)</string>
+         </property>
+         <layout class="QGridLayout" name="mcpGridLayout">
+          <item row="0" column="0">
+           <widget class="QLabel" name="mcpEnabledLabel">
+            <property name="toolTip">
+             <string>Start an embedded Model Context Protocol server that exposes the open capture to AI tools over a localhost HTTP endpoint. Takes effect on next launch.</string>
+            </property>
+            <property name="text">
+             <string>Enable MCP server (requires restart)</string>
+            </property>
+           </widget>
+          </item>
+          <item row="0" column="1">
+           <widget class="QCheckBox" name="MCP_Server_Enabled">
+            <property name="toolTip">
+             <string>Start an embedded Model Context Protocol server that exposes the open capture to AI tools over a localhost HTTP endpoint. Takes effect on next launch.</string>
+            </property>
+            <property name="text">
+             <string/>
+            </property>
+           </widget>
+          </item>
+          <item row="1" column="0">
+           <widget class="QLabel" name="mcpPortLabel">
+            <property name="toolTip">
+             <string>The TCP port the MCP server listens on. Bound to localhost (127.0.0.1) only. Takes effect on next launch.</string>
+            </property>
+            <property name="text">
+             <string>Server port (localhost only)</string>
+            </property>
+           </widget>
+          </item>
+          <item row="1" column="1">
+           <widget class="QSpinBox" name="MCP_Server_Port">
+            <property name="toolTip">
+             <string>The TCP port the MCP server listens on. Bound to localhost (127.0.0.1) only. Takes effect on next launch.</string>
+            </property>
+            <property name="minimum">
+             <number>1</number>
+            </property>
+            <property name="maximum">
+             <number>65535</number>
+            </property>
+            <property name="value">
+             <number>7398</number>
+            </property>
+           </widget>
+          </item>
+          <item row="2" column="0" colspan="2">
+           <spacer name="mcpVerticalSpacer">
+            <property name="orientation">
+             <enum>Qt::Vertical</enum>
+            </property>
+            <property name="sizeHint" stdset="0">
+             <size>
+              <width>20</width>
+              <height>387</height>
+             </size>
+            </property>
+           </spacer>
+          </item>
+         </layout>
+        </widget>
+       </item>
       </layout>
      </widget>
      <widget class="QWidget" name="replayTab">

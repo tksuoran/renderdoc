@@ -1,0 +1,55 @@
+# Embedded MCP server
+
+This directory implements a [Model Context Protocol](https://modelcontextprotocol.io) (MCP)
+server embedded directly in the qrenderdoc UI. It exposes the capture currently open in
+RenderDoc to AI tools (Claude Code / Desktop, etc.) over a localhost HTTP endpoint, so an AI
+can ask what capture is loaded and inspect its contents.
+
+## Files
+
+- `MCPServer.{h,cpp}` — the server: a `QObject` owning a worker `QThread` that runs a
+  `QTcpServer` accept/parse loop and dispatches JSON-RPC 2.0 (`initialize`, `tools/list`,
+  `tools/call`). Transport is HTTP POST; JSON is built with Qt's `QJsonDocument`/`QJsonObject`
+  (no third-party dependencies — Qt Network is already linked).
+- `MCPTools.cpp` — the tool catalog and per-tool handlers.
+
+## Enabling it
+
+Off by default. Enable any of:
+
+- Command line: `qrenderdoc.exe --mcp-server` (optionally `--mcp-port 7398`).
+- Settings dialog: **Core → MCP Server (AI Tools) → Enable MCP server** (takes effect on next
+  launch).
+- Config: set `MCP_Server_Enabled` / `MCP_Server_Port` in `UI.config`.
+
+The server binds to `127.0.0.1` only. Optional bearer-token auth: write a secret to
+`%USERPROFILE%\.claude\renderdoc_mcp_token` and clients must send
+`Authorization: Bearer <token>`. If the file is absent, auth is disabled.
+
+## Connecting Claude Code
+
+```
+claude mcp add --transport http renderdoc http://127.0.0.1:7398/
+```
+
+## Threading model
+
+All capture access is marshalled off the worker thread:
+
+- `GUIInvoke::blockcall(this, ...)` runs a lambda on the **UI thread** to read `ICaptureContext`
+  cached data (resources, textures, pipeline state, action tree).
+- `ICaptureContext::Replay().BlockInvoke(...)` runs on the **replay thread** for replay-controller
+  queries (e.g. shader disassembly).
+
+`set_event` calls `ICaptureContext::SetEventID`, moving the **live UI** to the selected event so
+subsequent state queries are consistent (RenderDoc has a single shared replay controller).
+
+## Tools (iteration 1 — read-only inspection)
+
+`list_captures`, `get_capture_info`, `get_frame_info`, `get_api_properties`,
+`get_action_tree` (paginated), `set_event`, `get_pipeline_state`, `list_resources`,
+`list_textures`, `list_buffers`, `get_resource`, `get_shader`, `disassemble_shader`,
+`get_debug_messages`.
+
+Resource ids are exchanged as the string form (e.g. `"ResourceId::1234"`) produced by the
+`list_*` tools and accepted back by `get_resource`.

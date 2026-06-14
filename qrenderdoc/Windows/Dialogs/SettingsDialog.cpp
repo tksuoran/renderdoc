@@ -301,6 +301,9 @@ SettingsDialog::SettingsDialog(ICaptureContext &ctx, QWidget *parent)
   ui->AllowGlobalHook->setChecked(m_Ctx.Config().AllowGlobalHook);
   ui->AllowProcessInject->setChecked(m_Ctx.Config().AllowProcessInject);
 
+  ui->MCP_Server_Enabled->setChecked(m_Ctx.Config().MCP_Server_Enabled);
+  ui->MCP_Server_Port->setValue(m_Ctx.Config().MCP_Server_Port);
+
   ui->EventBrowser_TimeUnit->setCurrentIndex((int)m_Ctx.Config().EventBrowser_TimeUnit);
   ui->EventBrowser_AddFake->setChecked(m_Ctx.Config().EventBrowser_AddFake);
   ui->EventBrowser_ApplyColors->setChecked(m_Ctx.Config().EventBrowser_ApplyColors);
@@ -556,6 +559,23 @@ void SettingsDialog::on_Font_PreferMonospaced_toggled(bool checked)
 void SettingsDialog::on_AlwaysReplayLocally_toggled(bool checked)
 {
   m_Ctx.Config().AlwaysReplayLocally = ui->AlwaysReplayLocally->isChecked();
+
+  m_Ctx.Config().Save();
+}
+
+void SettingsDialog::on_MCP_Server_Enabled_toggled(bool checked)
+{
+  m_Ctx.Config().MCP_Server_Enabled = ui->MCP_Server_Enabled->isChecked();
+
+  m_Ctx.Config().Save();
+}
+
+void SettingsDialog::on_MCP_Server_Port_valueChanged(int port)
+{
+  if(m_Init)
+    return;
+
+  m_Ctx.Config().MCP_Server_Port = ui->MCP_Server_Port->value();
 
   m_Ctx.Config().Save();
 }

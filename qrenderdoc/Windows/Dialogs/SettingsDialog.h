@@ -80,6 +80,8 @@ private slots:
   void on_ExternalTool_RGPIntegration_toggled(bool checked);
   void on_ExternalTool_RadeonGPUProfiler_textEdited(const QString &rgp);
   void on_browseRGPPath_clicked();
+  void on_MCP_Server_Enabled_toggled(bool checked);
+  void on_MCP_Server_Port_valueChanged(int port);
 
   // texture viewer
   void on_TextureViewer_PerTexSettings_toggled(bool checked);

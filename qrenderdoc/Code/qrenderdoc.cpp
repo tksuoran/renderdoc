@@ -23,6 +23,7 @@
  ******************************************************************************/
 
 #include <stdio.h>
+#include <memory>
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QDir>
@@ -34,6 +35,7 @@
 #include "Code/CaptureContext.h"
 #include "Code/QRDUtils.h"
 #include "Code/Resources.h"
+#include "Code/mcp/MCPServer.h"
 #include "Code/pyrenderdoc/PythonContext.h"
 #include "Windows/Dialogs/CrashDialog.h"
 #include "Windows/MainWindow.h"
@@ -351,6 +353,18 @@ int main(int argc, char *argv[])
                               tr("Run a python script after opening the main UI."),
                               lit("filename.py"));
   parser.addOption(uiscript);
+
+  QCommandLineOption mcpServer(
+      lit("mcp-server"),
+      tr("Start the embedded MCP server, exposing the open capture to AI tools over a localhost "
+         "HTTP endpoint."));
+  parser.addOption(mcpServer);
+
+  QCommandLineOption mcpPort(
+      lit("mcp-port"),
+      tr("The TCP port for the embedded MCP server (implies --mcp-server). Localhost only."),
+      lit("port"));
+  parser.addOption(mcpPort);
 
   // secret non-described options
   QCommandLineOption installLayer(lit("install_vulkan_layer"), QString(), lit("root_or_not"));
@@ -725,12 +739,41 @@ int main(int argc, char *argv[])
       {
         ctx.Begin(filename, remoteHost, remoteIdent, temp, uiscriptFile);
 
+        // optionally start the embedded MCP server, exposing the open capture to AI tools.
+        // off by default; enabled via the --mcp-server / --mcp-port options or the
+        // MCP_Server_Enabled config setting.
+        bool mcpEnabled =
+            config.MCP_Server_Enabled || parser.isSet(mcpServer) || parser.isSet(mcpPort);
+        int mcpPortValue = config.MCP_Server_Port;
+        if(parser.isSet(mcpPort))
+        {
+          bool portOk = false;
+          int p = parser.value(mcpPort).toInt(&portOk);
+          if(portOk && p > 0 && p < 65536)
+            mcpPortValue = p;
+          else
+            qWarning() << "Ignoring invalid --mcp-port value" << parser.value(mcpPort);
+        }
+
+        std::unique_ptr<MCPServer> mcp;
+        if(mcpEnabled)
+        {
+          mcp.reset(new MCPServer(ctx, mcpPortValue));
+          if(!mcp->start())
+            qWarning() << "MCP server failed to start on port" << mcpPortValue;
+        }
+
         while(ctx.isRunning())
         {
           application.processEvents(QEventLoop::WaitForMoreEvents);
           QCoreApplication::sendPostedEvents();
           QCoreApplication::sendPostedEvents(NULL, QEvent::DeferredDelete);
         }
+
+        // stop the server (joins its worker thread) before the CaptureContext is torn down so no
+        // in-flight request can touch a destroyed capture/replay.
+        if(mcp)
+          mcp->stop();
       }
 
       config.Save();

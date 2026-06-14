@@ -413,6 +413,12 @@ HEADERS += 3rdparty/toolwindowmanager/ToolWindowManager.h \
 SOURCES += 3rdparty/flowlayout/FlowLayout.cpp
 HEADERS += 3rdparty/flowlayout/FlowLayout.h
 
+# Add MCP server
+
+SOURCES += Code/mcp/MCPServer.cpp \
+    Code/mcp/MCPTools.cpp
+HEADERS += Code/mcp/MCPServer.h
+
 # Add pythoncapi-compat
 
 HEADERS += 3rdparty/pythoncapi_compat.h

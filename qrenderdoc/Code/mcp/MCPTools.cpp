@@ -1,0 +1,979 @@
+/******************************************************************************
+ * The MIT License (MIT)
+ *
+ * Copyright (c) 2016-2026 Baldur Karlsson
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ ******************************************************************************/
+
+// Implements the MCP tool catalog (tools/list) and the per-tool handlers (tools/call) for
+// MCPServer. All handlers run on the network worker thread and marshal into the UI thread via
+// GUIInvoke::blockcall (to read CaptureContext cached data) and into the replay thread via
+// ICaptureContext::Replay().BlockInvoke (for replay-controller queries).
+
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QJsonValue>
+#include <QStringList>
+#include "Code/Interface/QRDInterface.h"
+#include "Code/QRDUtils.h"
+#include "MCPServer.h"
+
+/////////////////////////////////////////////////////////////////////////////////////////////
+// small helpers
+
+static QString qs(const rdcstr &s)
+{
+  return QString(s);
+}
+
+static QString resIdStr(ResourceId id)
+{
+  return ToQStr(id);
+}
+
+static QJsonObject errorObj(const QString &msg)
+{
+  QJsonObject o;
+  o[lit("error")] = msg;
+  return o;
+}
+
+// Reads offset/limit pagination arguments, clamping limit to a sane range.
+static void readPaging(const QJsonObject &args, int defaultLimit, int &offset, int &limit)
+{
+  offset = args.value(lit("offset")).toInt(0);
+  if(offset < 0)
+    offset = 0;
+
+  limit = args.value(lit("limit")).toInt(defaultLimit);
+  if(limit < 1)
+    limit = 1;
+  if(limit > 2000)
+    limit = 2000;
+}
+
+// Verifies a capture is loaded and replayable. Runs the check on the UI thread.
+static bool captureReady(ICaptureContext &ctx, QObject *anchor, QString &why)
+{
+  bool ready = false;
+  GUIInvoke::blockcall(anchor, [&]() {
+    if(!ctx.IsCaptureLoaded())
+    {
+      why = lit("No capture is currently loaded in RenderDoc.");
+      return;
+    }
+    if(ctx.IsCaptureLoading())
+    {
+      why = lit("A capture is still loading; try again shortly.");
+      return;
+    }
+    ResultDetails fatal = ctx.GetFatalError();
+    if(!fatal.OK())
+    {
+      why = QFormatStr("Replay is in a fatal error state: %1").arg(qs(fatal.Message()));
+      return;
+    }
+    ready = true;
+  });
+  return ready;
+}
+
+static bool parseStage(const QString &s, ShaderStage &stage)
+{
+  const QString l = s.toLower();
+  if(l == lit("vertex") || l == lit("vs"))
+    stage = ShaderStage::Vertex;
+  else if(l == lit("hull") || l == lit("tess_control") || l == lit("hs"))
+    stage = ShaderStage::Hull;
+  else if(l == lit("domain") || l == lit("tess_eval") || l == lit("ds"))
+    stage = ShaderStage::Domain;
+  else if(l == lit("geometry") || l == lit("gs"))
+    stage = ShaderStage::Geometry;
+  else if(l == lit("pixel") || l == lit("fragment") || l == lit("ps") || l == lit("fs"))
+    stage = ShaderStage::Pixel;
+  else if(l == lit("compute") || l == lit("cs"))
+    stage = ShaderStage::Compute;
+  else
+    return false;
+  return true;
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////
+// tool handlers
+
+static QJsonObject tool_list_captures(ICaptureContext &ctx, QObject *anchor, bool &isError)
+{
+  (void)isError;
+
+  QJsonArray captures;
+  GUIInvoke::blockcall(anchor, [&]() {
+    if(ctx.IsCaptureLoaded())
+    {
+      QJsonObject c;
+      c[lit("filename")] = qs(ctx.GetCaptureFilename());
+      c[lit("loaded")] = true;
+      c[lit("loading")] = ctx.IsCaptureLoading();
+      c[lit("local")] = ctx.IsCaptureLocal();
+      c[lit("temporary")] = ctx.IsCaptureTemporary();
+      c[lit("currentEventId")] = (qint64)ctx.CurEvent();
+      captures.append(c);
+    }
+  });
+
+  QJsonObject o;
+  o[lit("count")] = captures.size();
+  o[lit("captures")] = captures;
+  return o;
+}
+
+static QJsonObject tool_get_capture_info(ICaptureContext &ctx, QObject *anchor, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  QJsonObject o;
+  GUIInvoke::blockcall(anchor, [&]() {
+    o[lit("filename")] = qs(ctx.GetCaptureFilename());
+    o[lit("local")] = ctx.IsCaptureLocal();
+    o[lit("temporary")] = ctx.IsCaptureTemporary();
+    o[lit("currentEventId")] = (qint64)ctx.CurEvent();
+    o[lit("api")] = ToQStr(ctx.APIProps().pipelineType);
+    o[lit("frameNumber")] = (qint64)ctx.FrameInfo().frameNumber;
+    o[lit("resourceCount")] = ctx.GetResources().count();
+    o[lit("textureCount")] = ctx.GetTextures().count();
+    o[lit("bufferCount")] = ctx.GetBuffers().count();
+    o[lit("debugMessageCount")] = ctx.DebugMessages().count();
+  });
+  return o;
+}
+
+static QJsonObject tool_get_frame_info(ICaptureContext &ctx, QObject *anchor, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  QJsonObject o;
+  GUIInvoke::blockcall(anchor, [&]() {
+    const FrameDescription &f = ctx.FrameInfo();
+    o[lit("frameNumber")] = (qint64)f.frameNumber;
+    o[lit("fileOffset")] = (qint64)f.fileOffset;
+    o[lit("uncompressedFileSize")] = (qint64)f.uncompressedFileSize;
+    o[lit("compressedFileSize")] = (qint64)f.compressedFileSize;
+    o[lit("persistentSize")] = (qint64)f.persistentSize;
+    o[lit("initDataSize")] = (qint64)f.initDataSize;
+    o[lit("captureTime")] = (qint64)f.captureTime;
+    o[lit("containsAnnotations")] = f.containsAnnotations;
+  });
+  return o;
+}
+
+static QJsonObject tool_get_api_properties(ICaptureContext &ctx, QObject *anchor, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  QJsonObject o;
+  GUIInvoke::blockcall(anchor, [&]() {
+    const APIProperties &api = ctx.APIProps();
+    o[lit("pipelineType")] = ToQStr(api.pipelineType);
+    o[lit("localRenderer")] = ToQStr(api.localRenderer);
+    o[lit("vendor")] = ToQStr(api.vendor);
+    o[lit("remoteReplay")] = api.remoteReplay;
+    o[lit("degraded")] = api.degraded;
+    o[lit("shaderDebugging")] = api.shaderDebugging;
+    o[lit("pixelHistory")] = api.pixelHistory;
+  });
+  return o;
+}
+
+static int countActions(const rdcarray<ActionDescription> &actions)
+{
+  int n = 0;
+  for(const ActionDescription &a : actions)
+  {
+    n++;
+    n += countActions(a.children);
+  }
+  return n;
+}
+
+static void flattenActions(const rdcarray<ActionDescription> &actions, const SDFile &sdfile,
+                           int depth, int &index, int offset, int limit, QJsonArray &out)
+{
+  for(const ActionDescription &a : actions)
+  {
+    const int myIndex = index++;
+
+    if(myIndex >= offset && out.size() < limit)
+    {
+      QJsonObject o;
+      o[lit("eventId")] = (qint64)a.eventId;
+      o[lit("actionId")] = (qint64)a.actionId;
+      o[lit("name")] = qs(a.GetName(sdfile));
+      o[lit("depth")] = depth;
+      o[lit("flags")] = ToQStr(a.flags);
+      if(a.numIndices > 0)
+        o[lit("numIndices")] = (qint64)a.numIndices;
+      if(a.numInstances > 0)
+        o[lit("numInstances")] = (qint64)a.numInstances;
+      o[lit("childCount")] = a.children.count();
+      out.append(o);
+    }
+
+    flattenActions(a.children, sdfile, depth + 1, index, offset, limit, out);
+  }
+}
+
+static QJsonObject tool_get_action_tree(ICaptureContext &ctx, QObject *anchor,
+                                        const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  int offset = 0, limit = 0;
+  readPaging(args, 200, offset, limit);
+
+  QJsonObject o;
+  GUIInvoke::blockcall(anchor, [&]() {
+    const rdcarray<ActionDescription> &roots = ctx.CurRootActions();
+    const SDFile &sdfile = ctx.GetStructuredFile();
+
+    QJsonArray actions;
+    int index = 0;
+    flattenActions(roots, sdfile, 0, index, offset, limit, actions);
+
+    o[lit("total")] = countActions(roots);
+    o[lit("offset")] = offset;
+    o[lit("limit")] = limit;
+    o[lit("returned")] = actions.size();
+    o[lit("actions")] = actions;
+  });
+  return o;
+}
+
+static QJsonObject tool_set_event(ICaptureContext &ctx, QObject *anchor, const QJsonObject &args,
+                                  bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  if(!args.contains(lit("eventId")))
+  {
+    isError = true;
+    return errorObj(lit("Missing required argument 'eventId'."));
+  }
+
+  const uint32_t eid = (uint32_t)args.value(lit("eventId")).toDouble();
+
+  QJsonObject o;
+  GUIInvoke::blockcall(anchor, [&]() {
+    // moves the live UI (Event Browser and all viewers) to this event
+    ctx.SetEventID({}, eid, eid, true);
+
+    o[lit("currentEventId")] = (qint64)ctx.CurEvent();
+    const ActionDescription *a = ctx.CurAction();
+    if(a)
+      o[lit("name")] = qs(a->GetName(ctx.GetStructuredFile()));
+  });
+  o[lit("ok")] = true;
+  return o;
+}
+
+static QJsonObject tool_get_pipeline_state(ICaptureContext &ctx, QObject *anchor, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  static const ShaderStage stages[] = {ShaderStage::Vertex,   ShaderStage::Hull,
+                                       ShaderStage::Domain,   ShaderStage::Geometry,
+                                       ShaderStage::Pixel,    ShaderStage::Compute};
+
+  QJsonObject o;
+  GUIInvoke::blockcall(anchor, [&]() {
+    const PipeState &pipe = ctx.CurPipelineState();
+
+    o[lit("eventId")] = (qint64)ctx.CurEvent();
+    o[lit("api")] = ToQStr(ctx.APIProps().pipelineType);
+    o[lit("topology")] = ToQStr(pipe.GetPrimitiveTopology());
+
+    QJsonObject shaders;
+    for(ShaderStage stage : stages)
+    {
+      ResourceId sh = pipe.GetShader(stage);
+      if(sh == ResourceId())
+        continue;
+
+      QJsonObject st;
+      st[lit("shader")] = resIdStr(sh);
+      st[lit("shaderName")] = qs(ctx.GetResourceName(sh));
+      const rdcstr entry = pipe.GetShaderEntryPoint(stage);
+      if(!entry.empty())
+        st[lit("entryPoint")] = qs(entry);
+      shaders[ToQStr(stage)] = st;
+    }
+    o[lit("shaders")] = shaders;
+
+    QJsonArray rts;
+    for(const Descriptor &d : pipe.GetOutputTargets())
+    {
+      if(d.resource == ResourceId())
+        continue;
+      QJsonObject rt;
+      rt[lit("resource")] = resIdStr(d.resource);
+      rt[lit("resourceName")] = qs(ctx.GetResourceName(d.resource));
+      rt[lit("format")] = qs(d.format.Name());
+      rts.append(rt);
+    }
+    o[lit("renderTargets")] = rts;
+
+    Descriptor depth = pipe.GetDepthTarget();
+    if(depth.resource != ResourceId())
+    {
+      QJsonObject dt;
+      dt[lit("resource")] = resIdStr(depth.resource);
+      dt[lit("resourceName")] = qs(ctx.GetResourceName(depth.resource));
+      dt[lit("format")] = qs(depth.format.Name());
+      o[lit("depthTarget")] = dt;
+    }
+  });
+  return o;
+}
+
+static QJsonObject tool_list_resources(ICaptureContext &ctx, QObject *anchor,
+                                       const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  int offset = 0, limit = 0;
+  readPaging(args, 200, offset, limit);
+  const QString typeFilter = args.value(lit("type")).toString();
+
+  QJsonObject o;
+  GUIInvoke::blockcall(anchor, [&]() {
+    const rdcarray<ResourceDescription> &resources = ctx.GetResources();
+
+    QJsonArray arr;
+    int matched = 0;
+    for(const ResourceDescription &res : resources)
+    {
+      const QString typeStr = ToQStr(res.type);
+      if(!typeFilter.isEmpty() && typeStr.compare(typeFilter, Qt::CaseInsensitive) != 0)
+        continue;
+
+      if(matched >= offset && arr.size() < limit)
+      {
+        QJsonObject r;
+        r[lit("id")] = resIdStr(res.resourceId);
+        r[lit("name")] = qs(ctx.GetResourceName(res.resourceId));
+        r[lit("type")] = typeStr;
+        arr.append(r);
+      }
+      matched++;
+    }
+
+    o[lit("total")] = matched;
+    o[lit("offset")] = offset;
+    o[lit("limit")] = limit;
+    o[lit("returned")] = arr.size();
+    o[lit("resources")] = arr;
+  });
+  return o;
+}
+
+static QJsonObject tool_list_textures(ICaptureContext &ctx, QObject *anchor,
+                                      const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  int offset = 0, limit = 0;
+  readPaging(args, 200, offset, limit);
+
+  QJsonObject o;
+  GUIInvoke::blockcall(anchor, [&]() {
+    const rdcarray<TextureDescription> &textures = ctx.GetTextures();
+
+    QJsonArray arr;
+    for(int i = offset; i < textures.count() && arr.size() < limit; i++)
+    {
+      const TextureDescription &t = textures[i];
+      QJsonObject r;
+      r[lit("id")] = resIdStr(t.resourceId);
+      r[lit("name")] = qs(ctx.GetResourceName(t.resourceId));
+      r[lit("type")] = ToQStr(t.type);
+      r[lit("format")] = qs(t.format.Name());
+      r[lit("width")] = (qint64)t.width;
+      r[lit("height")] = (qint64)t.height;
+      r[lit("depth")] = (qint64)t.depth;
+      r[lit("mips")] = (qint64)t.mips;
+      r[lit("arraySize")] = (qint64)t.arraysize;
+      r[lit("samples")] = (qint64)t.msSamp;
+      r[lit("byteSize")] = (qint64)t.byteSize;
+      arr.append(r);
+    }
+
+    o[lit("total")] = textures.count();
+    o[lit("offset")] = offset;
+    o[lit("limit")] = limit;
+    o[lit("returned")] = arr.size();
+    o[lit("textures")] = arr;
+  });
+  return o;
+}
+
+static QJsonObject tool_list_buffers(ICaptureContext &ctx, QObject *anchor, const QJsonObject &args,
+                                     bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  int offset = 0, limit = 0;
+  readPaging(args, 200, offset, limit);
+
+  QJsonObject o;
+  GUIInvoke::blockcall(anchor, [&]() {
+    const rdcarray<BufferDescription> &buffers = ctx.GetBuffers();
+
+    QJsonArray arr;
+    for(int i = offset; i < buffers.count() && arr.size() < limit; i++)
+    {
+      const BufferDescription &b = buffers[i];
+      QJsonObject r;
+      r[lit("id")] = resIdStr(b.resourceId);
+      r[lit("name")] = qs(ctx.GetResourceName(b.resourceId));
+      r[lit("byteLength")] = (qint64)b.length;
+      r[lit("flags")] = ToQStr(b.creationFlags);
+      if(b.gpuAddress != 0)
+        r[lit("gpuAddress")] = (qint64)b.gpuAddress;
+      arr.append(r);
+    }
+
+    o[lit("total")] = buffers.count();
+    o[lit("offset")] = offset;
+    o[lit("limit")] = limit;
+    o[lit("returned")] = arr.size();
+    o[lit("buffers")] = arr;
+  });
+  return o;
+}
+
+static QJsonObject tool_get_resource(ICaptureContext &ctx, QObject *anchor, const QJsonObject &args,
+                                     bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  const QString idStr = args.value(lit("id")).toString();
+  if(idStr.isEmpty())
+  {
+    isError = true;
+    return errorObj(lit("Missing required argument 'id' (use the id string from a list_* tool)."));
+  }
+
+  QJsonObject o;
+  bool found = false;
+  GUIInvoke::blockcall(anchor, [&]() {
+    for(const ResourceDescription &res : ctx.GetResources())
+    {
+      if(resIdStr(res.resourceId) != idStr)
+        continue;
+
+      found = true;
+      o[lit("id")] = idStr;
+      o[lit("name")] = qs(ctx.GetResourceName(res.resourceId));
+      o[lit("type")] = ToQStr(res.type);
+      o[lit("autogeneratedName")] = res.autogeneratedName;
+
+      QJsonArray derived;
+      for(ResourceId d : res.derivedResources)
+        derived.append(resIdStr(d));
+      o[lit("derivedResources")] = derived;
+
+      QJsonArray parents;
+      for(ResourceId p : res.parentResources)
+        parents.append(resIdStr(p));
+      o[lit("parentResources")] = parents;
+
+      TextureDescription *tex = ctx.GetTexture(res.resourceId);
+      if(tex)
+      {
+        QJsonObject t;
+        t[lit("format")] = qs(tex->format.Name());
+        t[lit("textureType")] = ToQStr(tex->type);
+        t[lit("width")] = (qint64)tex->width;
+        t[lit("height")] = (qint64)tex->height;
+        t[lit("depth")] = (qint64)tex->depth;
+        t[lit("mips")] = (qint64)tex->mips;
+        t[lit("arraySize")] = (qint64)tex->arraysize;
+        t[lit("samples")] = (qint64)tex->msSamp;
+        t[lit("byteSize")] = (qint64)tex->byteSize;
+        o[lit("texture")] = t;
+      }
+
+      BufferDescription *buf = ctx.GetBuffer(res.resourceId);
+      if(buf)
+      {
+        QJsonObject b;
+        b[lit("byteLength")] = (qint64)buf->length;
+        b[lit("flags")] = ToQStr(buf->creationFlags);
+        if(buf->gpuAddress != 0)
+          b[lit("gpuAddress")] = (qint64)buf->gpuAddress;
+        o[lit("buffer")] = b;
+      }
+      break;
+    }
+  });
+
+  if(!found)
+  {
+    isError = true;
+    return errorObj(lit("No resource found with id ") + idStr);
+  }
+  return o;
+}
+
+static QJsonObject tool_get_shader(ICaptureContext &ctx, QObject *anchor, const QJsonObject &args,
+                                   bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  ShaderStage stage = ShaderStage::Vertex;
+  if(!parseStage(args.value(lit("stage")).toString(), stage))
+  {
+    isError = true;
+    return errorObj(
+        lit("Missing or invalid 'stage' (vertex|hull|domain|geometry|pixel|compute)."));
+  }
+
+  QJsonObject o;
+  bool found = false;
+  GUIInvoke::blockcall(anchor, [&]() {
+    const PipeState &pipe = ctx.CurPipelineState();
+    const ShaderReflection *refl = pipe.GetShaderReflection(stage);
+    if(!refl)
+      return;
+
+    found = true;
+    o[lit("stage")] = ToQStr(stage);
+    o[lit("resourceId")] = resIdStr(refl->resourceId);
+    o[lit("resourceName")] = qs(ctx.GetResourceName(refl->resourceId));
+    o[lit("entryPoint")] = qs(refl->entryPoint);
+    o[lit("encoding")] = ToQStr(refl->encoding);
+    o[lit("inputCount")] = refl->inputSignature.count();
+    o[lit("outputCount")] = refl->outputSignature.count();
+
+    QJsonArray cbs;
+    for(const ConstantBlock &cb : refl->constantBlocks)
+    {
+      QJsonObject c;
+      c[lit("name")] = qs(cb.name);
+      c[lit("variableCount")] = cb.variables.count();
+      c[lit("byteSize")] = (qint64)cb.byteSize;
+      c[lit("bufferBacked")] = cb.bufferBacked;
+      cbs.append(c);
+    }
+    o[lit("constantBlocks")] = cbs;
+
+    QJsonArray ro;
+    for(const ShaderResource &res : refl->readOnlyResources)
+    {
+      QJsonObject r;
+      r[lit("name")] = qs(res.name);
+      r[lit("descriptorType")] = ToQStr(res.descriptorType);
+      ro.append(r);
+    }
+    o[lit("readOnlyResources")] = ro;
+
+    QJsonArray rw;
+    for(const ShaderResource &res : refl->readWriteResources)
+    {
+      QJsonObject r;
+      r[lit("name")] = qs(res.name);
+      r[lit("descriptorType")] = ToQStr(res.descriptorType);
+      rw.append(r);
+    }
+    o[lit("readWriteResources")] = rw;
+
+    if(stage == ShaderStage::Compute)
+    {
+      QJsonArray dim;
+      dim.append((qint64)refl->dispatchThreadsDimension[0]);
+      dim.append((qint64)refl->dispatchThreadsDimension[1]);
+      dim.append((qint64)refl->dispatchThreadsDimension[2]);
+      o[lit("threadDimensions")] = dim;
+    }
+  });
+
+  if(!found)
+  {
+    isError = true;
+    return errorObj(lit("No shader bound at the requested stage for the current event."));
+  }
+  return o;
+}
+
+static QJsonObject tool_disassemble_shader(ICaptureContext &ctx, QObject *anchor,
+                                           const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  ShaderStage stage = ShaderStage::Vertex;
+  if(!parseStage(args.value(lit("stage")).toString(), stage))
+  {
+    isError = true;
+    return errorObj(
+        lit("Missing or invalid 'stage' (vertex|hull|domain|geometry|pixel|compute)."));
+  }
+
+  const QString requestedTarget = args.value(lit("target")).toString();
+
+  // grab the reflection + owning pipeline on the UI thread (reads cached pipeline state)
+  const ShaderReflection *refl = NULL;
+  ResourceId pipeline;
+  GUIInvoke::blockcall(anchor, [&]() {
+    const PipeState &pipe = ctx.CurPipelineState();
+    refl = pipe.GetShaderReflection(stage);
+    if(refl)
+      pipeline = (stage == ShaderStage::Compute) ? pipe.GetComputePipelineObject()
+                                                 : pipe.GetGraphicsPipelineObject();
+  });
+
+  if(!refl)
+  {
+    isError = true;
+    return errorObj(lit("No shader bound at the requested stage for the current event."));
+  }
+
+  QString disassembly;
+  QString usedTarget = requestedTarget;
+  QStringList availableTargets;
+
+  // disassembly is a replay-controller query - run it on the replay thread
+  ctx.Replay().BlockInvoke([&](IReplayController *r) {
+    rdcarray<rdcstr> targets = r->GetDisassemblyTargets(true);
+    for(const rdcstr &t : targets)
+      availableTargets.append(qs(t));
+
+    rdcstr target(requestedTarget);
+    if(target.empty() && !targets.empty())
+    {
+      target = targets[0];
+      usedTarget = qs(target);
+    }
+
+    disassembly = qs(r->DisassembleShader(pipeline, refl, target));
+  });
+
+  const int cap = 200000;
+  const bool truncated = disassembly.size() > cap;
+  if(truncated)
+    disassembly = disassembly.left(cap);
+
+  QJsonObject o;
+  o[lit("stage")] = ToQStr(stage);
+  o[lit("target")] = usedTarget;
+
+  QJsonArray targetsArr;
+  for(const QString &t : availableTargets)
+    targetsArr.append(t);
+  o[lit("availableTargets")] = targetsArr;
+
+  o[lit("disassembly")] = disassembly;
+  if(truncated)
+    o[lit("truncated")] = true;
+  return o;
+}
+
+static QJsonObject tool_get_debug_messages(ICaptureContext &ctx, QObject *anchor,
+                                           const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  int offset = 0, limit = 0;
+  readPaging(args, 200, offset, limit);
+
+  QJsonObject o;
+  GUIInvoke::blockcall(anchor, [&]() {
+    const rdcarray<DebugMessage> &msgs = ctx.DebugMessages();
+
+    QJsonArray arr;
+    for(int i = offset; i < msgs.count() && arr.size() < limit; i++)
+    {
+      const DebugMessage &m = msgs[i];
+      QJsonObject r;
+      r[lit("eventId")] = (qint64)m.eventId;
+      r[lit("category")] = ToQStr(m.category);
+      r[lit("severity")] = ToQStr(m.severity);
+      r[lit("source")] = ToQStr(m.source);
+      r[lit("messageId")] = (qint64)m.messageID;
+      r[lit("description")] = qs(m.description);
+      arr.append(r);
+    }
+
+    o[lit("total")] = msgs.count();
+    o[lit("offset")] = offset;
+    o[lit("limit")] = limit;
+    o[lit("returned")] = arr.size();
+    o[lit("messages")] = arr;
+  });
+  return o;
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////
+// tool catalog
+
+static QJsonObject prop(const QString &type, const QString &desc)
+{
+  QJsonObject o;
+  o[lit("type")] = type;
+  o[lit("description")] = desc;
+  return o;
+}
+
+static QJsonObject toolDef(const QString &name, const QString &desc, const QJsonObject &properties,
+                           const QStringList &required = QStringList())
+{
+  QJsonObject schema;
+  schema[lit("type")] = lit("object");
+  schema[lit("properties")] = properties;
+  if(!required.isEmpty())
+  {
+    QJsonArray req;
+    for(const QString &r : required)
+      req.append(r);
+    schema[lit("required")] = req;
+  }
+
+  QJsonObject t;
+  t[lit("name")] = name;
+  t[lit("description")] = desc;
+  t[lit("inputSchema")] = schema;
+  return t;
+}
+
+static QJsonObject pagingProps(const QString &what)
+{
+  QJsonObject props;
+  props[lit("offset")] = prop(lit("integer"), lit("Index of the first ") + what + lit(" to return (default 0)."));
+  props[lit("limit")] = prop(lit("integer"), lit("Maximum number of ") + what + lit(" to return (default 200, max 2000)."));
+  return props;
+}
+
+QJsonArray MCPServer::toolDefinitions()
+{
+  QJsonArray tools;
+
+  tools.append(toolDef(lit("list_captures"),
+                       lit("List the capture(s) currently open in RenderDoc. RenderDoc holds at "
+                           "most one capture at a time, so this returns zero or one entry."),
+                       QJsonObject()));
+
+  tools.append(toolDef(lit("get_capture_info"),
+                       lit("Get summary information about the currently loaded capture: filename, "
+                           "API, current event, and resource/texture/buffer counts."),
+                       QJsonObject()));
+
+  tools.append(toolDef(lit("get_frame_info"),
+                       lit("Get frame metadata for the loaded capture: frame number, file sizes, "
+                           "and capture timestamp."),
+                       QJsonObject()));
+
+  tools.append(toolDef(lit("get_api_properties"),
+                       lit("Get API properties of the loaded capture: graphics API, GPU vendor, "
+                           "and replay capabilities."),
+                       QJsonObject()));
+
+  {
+    QJsonObject props = pagingProps(lit("actions"));
+    tools.append(toolDef(
+        lit("get_action_tree"),
+        lit("Browse the action/event tree (draws, dispatches, markers, etc.) of the loaded "
+            "capture as a flattened, paginated, depth-annotated list."),
+        props));
+  }
+
+  {
+    QJsonObject props;
+    props[lit("eventId")] = prop(lit("integer"), lit("The event ID to navigate to."));
+    tools.append(toolDef(
+        lit("set_event"),
+        lit("Navigate RenderDoc to a specific event. This moves the live UI (Event Browser and "
+            "all viewers) so subsequent state queries reflect this event."),
+        props, QStringList() << lit("eventId")));
+  }
+
+  tools.append(toolDef(lit("get_pipeline_state"),
+                       lit("Get a summary of the bound pipeline state at the current event: bound "
+                           "shaders per stage, primitive topology, render targets and depth target."),
+                       QJsonObject()));
+
+  {
+    QJsonObject props = pagingProps(lit("resources"));
+    props[lit("type")] = prop(lit("string"), lit("Optional resource type filter (e.g. Texture, "
+                                                  "Buffer, Shader), case-insensitive."));
+    tools.append(toolDef(lit("list_resources"),
+                         lit("List resources in the loaded capture (id, name, type)."), props));
+  }
+
+  tools.append(toolDef(lit("list_textures"),
+                       lit("List textures in the loaded capture with dimensions, format and mip/"
+                           "array/sample counts."),
+                       pagingProps(lit("textures"))));
+
+  tools.append(toolDef(lit("list_buffers"),
+                       lit("List buffers in the loaded capture with byte length and usage flags."),
+                       pagingProps(lit("buffers"))));
+
+  {
+    QJsonObject props;
+    props[lit("id")] = prop(lit("string"), lit("The resource id string from a list_* tool (e.g. "
+                                               "\"ResourceId::1234\")."));
+    tools.append(toolDef(lit("get_resource"),
+                         lit("Get full details for a single resource by id, including texture or "
+                             "buffer specifics and derived/parent resources."),
+                         props, QStringList() << lit("id")));
+  }
+
+  {
+    QJsonObject props;
+    props[lit("stage")] = prop(lit("string"), lit("Shader stage: vertex, hull, domain, geometry, "
+                                                  "pixel, or compute."));
+    tools.append(toolDef(lit("get_shader"),
+                         lit("Get shader reflection for the shader bound at a stage at the current "
+                             "event: entry point, encoding, constant blocks and resource bindings."),
+                         props, QStringList() << lit("stage")));
+  }
+
+  {
+    QJsonObject props;
+    props[lit("stage")] = prop(lit("string"), lit("Shader stage: vertex, hull, domain, geometry, "
+                                                  "pixel, or compute."));
+    props[lit("target")] = prop(lit("string"), lit("Optional disassembly target (see "
+                                                   "availableTargets); defaults to the first."));
+    tools.append(toolDef(lit("disassemble_shader"),
+                         lit("Disassemble the shader bound at a stage at the current event. Output "
+                             "is capped in length."),
+                         props, QStringList() << lit("stage")));
+  }
+
+  tools.append(toolDef(lit("get_debug_messages"),
+                       lit("List validation/debug messages recorded in the loaded capture."),
+                       pagingProps(lit("messages"))));
+
+  return tools;
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////
+// dispatch
+
+bool MCPServer::callTool(const QString &name, const QJsonObject &args, QJsonObject &payload,
+                         bool &isError)
+{
+  isError = false;
+
+  if(name == lit("list_captures"))
+    payload = tool_list_captures(m_Ctx, this, isError);
+  else if(name == lit("get_capture_info"))
+    payload = tool_get_capture_info(m_Ctx, this, isError);
+  else if(name == lit("get_frame_info"))
+    payload = tool_get_frame_info(m_Ctx, this, isError);
+  else if(name == lit("get_api_properties"))
+    payload = tool_get_api_properties(m_Ctx, this, isError);
+  else if(name == lit("get_action_tree"))
+    payload = tool_get_action_tree(m_Ctx, this, args, isError);
+  else if(name == lit("set_event"))
+    payload = tool_set_event(m_Ctx, this, args, isError);
+  else if(name == lit("get_pipeline_state"))
+    payload = tool_get_pipeline_state(m_Ctx, this, isError);
+  else if(name == lit("list_resources"))
+    payload = tool_list_resources(m_Ctx, this, args, isError);
+  else if(name == lit("list_textures"))
+    payload = tool_list_textures(m_Ctx, this, args, isError);
+  else if(name == lit("list_buffers"))
+    payload = tool_list_buffers(m_Ctx, this, args, isError);
+  else if(name == lit("get_resource"))
+    payload = tool_get_resource(m_Ctx, this, args, isError);
+  else if(name == lit("get_shader"))
+    payload = tool_get_shader(m_Ctx, this, args, isError);
+  else if(name == lit("disassemble_shader"))
+    payload = tool_disassemble_shader(m_Ctx, this, args, isError);
+  else if(name == lit("get_debug_messages"))
+    payload = tool_get_debug_messages(m_Ctx, this, args, isError);
+  else
+    return false;
+
+  return true;
+}

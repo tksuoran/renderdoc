@@ -384,6 +384,23 @@ DECLARE_REFLECTION_STRUCT(BugReport);
   CONFIG_SETTING_VAL(public, int, int, LocalProxyAPI, -1)                                          \
                                                                                                    \
   DOCUMENT(                                                                                        \
+      "``True`` if the embedded MCP (Model Context Protocol) server should be started on launch, " \
+      "exposing the open capture to AI tools over a localhost HTTP endpoint.\n"                     \
+      "\n"                                                                                          \
+      "Defaults to ``False``."                                                                      \
+      ""                                                                                            \
+      ":type: bool");                                                                              \
+  CONFIG_SETTING_VAL(public, bool, bool, MCP_Server_Enabled, false)                                \
+                                                                                                   \
+  DOCUMENT(                                                                                        \
+      "The TCP port the embedded MCP server listens on (bound to localhost only).\n"               \
+      "\n"                                                                                          \
+      "Defaults to ``7398``."                                                                       \
+      ""                                                                                            \
+      ":type: int");                                                                               \
+  CONFIG_SETTING_VAL(public, int, int, MCP_Server_Port, 7398)                                      \
+                                                                                                   \
+  DOCUMENT(                                                                                        \
       "A list of strings with saved formats for the buffer formatter. The first line is the "      \
       "name and the rest of the contents are the formats.\n"                                       \
       "\n"                                                                                         \
