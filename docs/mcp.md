@@ -60,7 +60,7 @@ good at:
 | Agent transport | **Native MCP** (JSON-RPC over HTTP) | **CLI only** — agent shells out to `rdx.bat` / `bin/rdx`; no MCP transport |
 | What it drives | The **live, already-open** capture in the GUI | Its **own** headless replay session(s) it opens from `.rdc` files |
 | Dependencies | None beyond Qt | Bundles a full Python + `renderdoc.pyd` runtime |
-| Surface area | 48 tools (inspection + data readback + shader debugging + process attach/connect/capture) | ~196 `rd.*` tools (read, write, debug, perf, export, remote) |
+| Surface area | 49 tools (inspection + data readback + shader debugging + process attach/connect/capture) | ~196 `rd.*` tools (read, write, debug, perf, export, remote) |
 | Capture source | The open capture; or inject into a running **local** process to make new captures | `rd.capture.open_file` / `open_replay`, incl. remote/Android |
 | Mutation | Navigation (`set_event`); opt-in process injection + capture trigger | Shader edit/replace, resource rename, capture trigger, etc. |
 | Sessions | Single (the open one) | Multiple isolated daemon contexts, warm resume |
@@ -220,7 +220,7 @@ explicitly instead: set `VK_ADD_LAYER_PATH` to this build's dir (plus the `DISAB
 
 ## Reference for current capabilities
 
-The 41 inspection, data-readback and shader-debugging tools are **read-only** except `set_event`,
+The 42 inspection, data-readback and shader-debugging tools are **read-only** except `set_event`,
 which only changes the navigation position (and `diff_pipeline_state`, which navigates internally to
 sample two events then restores the original position). The shader-debugging tools run a replay-side
 simulation and reset the replay afterwards, so they do not mutate the capture either. The 7
@@ -316,6 +316,7 @@ run on the replay thread.
 | `get_texture_histogram` | `resourceId` *(required)*, `mip`, `slice`, `sample`, `minValue`, `maxValue`, `channels` | Bucket counts over the value range (auto-derived from min/max unless given) for the selected channels. |
 | `get_pixel_history` | `resourceId` *(required)*, `x` *(required)*, `y` *(required)*, `mip`, `slice`, `sample` | Per-fragment modification history of one pixel: event id, primitive, pass/fail reasons, and pre/shader-out/post colour-depth-stencil. Needs `pixelHistory` support. |
 | `get_constant_buffer_contents` | `stage` *(required)*, `slot`, `arrayIndex` | The live, decoded variable tree of a bound constant block (named, typed scalars/vectors/matrices/structs/arrays). Also covers push constants / root constants / uniforms. |
+| `get_postvs_data` | `stage`, `instance`, `view`, `offset`, `count` | The post-transform mesh output at the current draw (the data behind the Mesh Viewer's VS Out / GS Out): the decoded clip-space position stream in draw order (resolving the output index buffer + base vertex), plus topology, output vertex count, stride and position format. `stage` is `vsout` (default) or `gsout`. Vertex count capped (default 64 / max 1024). |
 
 ### Diagnostics
 
@@ -509,8 +510,10 @@ What is still missing here:
   repeated single-pixel pick, so it is bounded to small rectangles. *(cf. `rd.texture.*`)*
 - **Buffer contents** — full struct-layout decode (using a buffer's declared layout) and byte
   pattern search; `decode_buffer` handles flat arrays of a single element format. *(cf. `rd.buffer.*`)*
-- **Mesh / geometry** — post-VS and post-GS vertex data, decoded vertex/index buffers, the
-  drawcall mesh config used by the Mesh Viewer. *(cf. `rd.mesh.*`)*
+- **Mesh / geometry** — `get_postvs_data` now returns the post-VS / post-GS **position** stream
+  (clip-space, in draw order, resolving the output index buffer). Still missing: the full set of
+  per-vertex outputs beyond position (all varyings, via the output signature), the assembled
+  **VS-input** mesh, and mesh/task-shader (`MeshOut` / `TaskOut`) output. *(cf. `rd.mesh.*`)*
 
 ### Deeper pipeline state
 

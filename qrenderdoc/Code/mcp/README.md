@@ -79,9 +79,10 @@ root constants) and `get_root_signature` (D3D12 only).
 Data readback (actual GPU data, run on the replay thread): `get_buffer_data` (raw buffer bytes as
 hex), `decode_buffer` (typed element arrays — `float3` positions, `uint` indices, …), `pick_pixel`
 (one texture pixel), `read_texture_region` (a decoded pixel rectangle), `get_texture_minmax`,
-`get_texture_histogram`, `get_pixel_history` (per-fragment modification history of a pixel) and
+`get_texture_histogram`, `get_pixel_history` (per-fragment modification history of a pixel),
 `get_constant_buffer_contents` (the live, decoded constant-block variable tree — also push
-constants / root constants / uniforms).
+constants / root constants / uniforms) and `get_postvs_data` (the post-VS / post-GS mesh output —
+the decoded clip-space position stream in draw order, behind the Mesh Viewer's VS Out / GS Out).
 
 Shader workflow: `get_shader_source` returns the high-level source (when the capture embeds debug
 info) plus entry point, compile flags, debuggability and per-stage shader messages. `debug_vertex`,

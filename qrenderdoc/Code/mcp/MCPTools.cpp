@@ -2224,6 +2224,311 @@ static QJsonObject tool_decode_buffer(ICaptureContext &ctx, QObject *anchor, con
   return o;
 }
 
+// Decode one element described by a *regular* ResourceFormat into a JSON array of component values.
+// Handles the float/half and integer cases that cover post-VS position output; returns false for
+// special/packed or otherwise unsupported formats (the caller then falls back to raw hex).
+static bool decodeResourceFormatElement(const byte *p, const ResourceFormat &fmt, QJsonArray &out)
+{
+  if(fmt.Special())
+    return false;
+  const int n = (int)fmt.compCount;
+  const int w = (int)fmt.compByteWidth;
+  if(n < 1 || n > 4)
+    return false;
+
+  for(int c = 0; c < n; c++)
+  {
+    const byte *cp = p + (size_t)c * (size_t)w;
+    if(fmt.compType == CompType::Float)
+    {
+      if(w == 4)
+      {
+        float v;
+        memcpy(&v, cp, 4);
+        out.append((double)v);
+      }
+      else if(w == 2)
+      {
+        uint16_t h;
+        memcpy(&h, cp, 2);
+        out.append((double)(float)rdhalf::make(h));
+      }
+      else if(w == 8)
+      {
+        double v;
+        memcpy(&v, cp, 8);
+        out.append(v);
+      }
+      else
+      {
+        return false;
+      }
+    }
+    else if(fmt.compType == CompType::UInt || fmt.compType == CompType::UScaled)
+    {
+      if(w == 4)
+      {
+        uint32_t v;
+        memcpy(&v, cp, 4);
+        out.append((qint64)v);
+      }
+      else if(w == 2)
+      {
+        uint16_t v;
+        memcpy(&v, cp, 2);
+        out.append((qint64)v);
+      }
+      else if(w == 1)
+      {
+        out.append((qint64)*cp);
+      }
+      else
+      {
+        return false;
+      }
+    }
+    else if(fmt.compType == CompType::SInt || fmt.compType == CompType::SScaled)
+    {
+      if(w == 4)
+      {
+        int32_t v;
+        memcpy(&v, cp, 4);
+        out.append(v);
+      }
+      else if(w == 2)
+      {
+        int16_t v;
+        memcpy(&v, cp, 2);
+        out.append((int)v);
+      }
+      else if(w == 1)
+      {
+        int8_t v;
+        memcpy(&v, cp, 1);
+        out.append((int)v);
+      }
+      else
+      {
+        return false;
+      }
+    }
+    else
+    {
+      // UNorm/SNorm/SRGB/etc. - not needed for clip-space position output
+      return false;
+    }
+  }
+  return true;
+}
+
+// Resolve a raw post-VS index (zero-extended to 32-bit) into a vertex index, applying base vertex
+// and primitive restart, mirroring the Mesh Viewer's CalcIndex. Sets 'restart' when the value is the
+// restart sentinel (the full restart index, or the all-ones value for the index width).
+static uint32_t resolvePostVSIndex(uint32_t rawIdx, const MeshFormat &mf, bool &restart)
+{
+  restart = false;
+  if(mf.allowRestart)
+  {
+    uint32_t widthMax = 0xffffffffu;
+    if(mf.indexByteStride == 1)
+      widthMax = 0xffu;
+    else if(mf.indexByteStride == 2)
+      widthMax = 0xffffu;
+    if(rawIdx == mf.restartIndex || rawIdx == widthMax)
+    {
+      restart = true;
+      return rawIdx;
+    }
+  }
+
+  // apply base vertex (clamp to 0 when subtracting), as CalcIndex does
+  if(mf.baseVertex < 0)
+  {
+    uint32_t sub = (uint32_t)(-mf.baseVertex);
+    return rawIdx < sub ? 0 : rawIdx - sub;
+  }
+  return rawIdx + (uint32_t)mf.baseVertex;
+}
+
+static QJsonObject tool_get_postvs_data(ICaptureContext &ctx, QObject *anchor,
+                                        const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  // map the requested stage to the post-transform mesh output stage
+  const QString stageStr = args.value(lit("stage")).toString().toLower();
+  MeshDataStage meshStage = MeshDataStage::VSOut;
+  if(stageStr.isEmpty() || stageStr == lit("vsout") || stageStr == lit("vs") ||
+     stageStr == lit("vertex") || stageStr == lit("out"))
+    meshStage = MeshDataStage::VSOut;
+  else if(stageStr == lit("gsout") || stageStr == lit("gs") || stageStr == lit("geometry") ||
+          stageStr == lit("ds") || stageStr == lit("domain") || stageStr == lit("tess_eval"))
+    meshStage = MeshDataStage::GSOut;
+  else
+  {
+    isError = true;
+    return errorObj(lit("Invalid 'stage'. Use 'vsout' (vertex shader output) or 'gsout' "
+                        "(geometry/tessellation output)."));
+  }
+
+  const uint32_t instance = (uint32_t)args.value(lit("instance")).toInt(0);
+  const uint32_t view = (uint32_t)args.value(lit("view")).toInt(0);
+  uint32_t offset = (uint32_t)args.value(lit("offset")).toInt(0);
+  int count = args.value(lit("count")).toInt(64);
+  if(count < 1)
+    count = 1;
+  if(count > 1024)
+    count = 1024;
+
+  // GetPostVSData is only meaningful at a drawcall
+  bool isDraw = false;
+  uint32_t eid = 0;
+  GUIInvoke::blockcall(anchor, [&]() {
+    eid = ctx.CurEvent();
+    const ActionDescription *a = ctx.CurAction();
+    isDraw = a && (a->flags & (ActionFlags::Drawcall | ActionFlags::MeshDispatch));
+  });
+
+  if(!isDraw)
+  {
+    isError = true;
+    return errorObj(lit("The current event is not a drawcall; navigate to a draw with set_event "
+                        "first."));
+  }
+
+  QJsonObject o;
+  // everything (fetch + buffer reads + decode) happens on the replay thread in one hop
+  ctx.Replay().BlockInvoke([&](IReplayController *r) {
+    const MeshFormat mf = r->GetPostVSData(instance, view, meshStage);
+
+    o[lit("eventId")] = (qint64)eid;
+    o[lit("stage")] = (meshStage == MeshDataStage::VSOut) ? lit("vsout") : lit("gsout");
+    o[lit("topology")] = ToQStr(mf.topology);
+    o[lit("numIndices")] = (qint64)mf.numIndices;
+    o[lit("vertexByteStride")] = (qint64)mf.vertexByteStride;
+    o[lit("positionFormat")] = qs(mf.format.Name());
+    o[lit("baseVertex")] = mf.baseVertex;
+    o[lit("instanced")] = mf.instanced;
+    o[lit("unproject")] = mf.unproject;
+    o[lit("flipY")] = mf.flipY;
+    const bool indexed = (mf.indexResourceId != ResourceId() && mf.indexByteStride > 0);
+    o[lit("indexed")] = indexed;
+    if(!mf.status.empty())
+      o[lit("status")] = qs(mf.status);
+
+    if(mf.numIndices == 0 || mf.vertexResourceId == ResourceId() || mf.vertexByteStride == 0)
+    {
+      // no output for this stage (e.g. gsout with no geometry/tess shader, or fetch failed)
+      o[lit("offset")] = (qint64)offset;
+      o[lit("returned")] = 0;
+      o[lit("vertices")] = QJsonArray();
+      o[lit("note")] = lit("No post-transform vertex output for this stage at this event.");
+      return;
+    }
+
+    if(offset > mf.numIndices)
+      offset = mf.numIndices;
+    uint32_t rows = (uint32_t)count;
+    if(rows > mf.numIndices - offset)
+      rows = mf.numIndices - offset;
+
+    // read the index window in one go (indexed draws only)
+    bytebuf idxData;
+    if(indexed)
+      idxData = r->GetBufferData(mf.indexResourceId,
+                                 mf.indexByteOffset + (uint64_t)offset * mf.indexByteStride,
+                                 (uint64_t)rows * mf.indexByteStride);
+
+    QJsonArray verts;
+    // for non-indexed output the vertices are contiguous, so read the whole window once
+    bytebuf vtxBlock;
+    if(!indexed)
+      vtxBlock = r->GetBufferData(mf.vertexResourceId,
+                                  mf.vertexByteOffset + (uint64_t)offset * mf.vertexByteStride,
+                                  (uint64_t)rows * mf.vertexByteStride);
+
+    for(uint32_t i = 0; i < rows; i++)
+    {
+      QJsonObject ve;
+      ve[lit("row")] = (qint64)(offset + i);
+
+      uint32_t idx = offset + i;
+      const byte *vp = NULL;
+      bytebuf vtxOne;
+
+      if(indexed)
+      {
+        // decode the raw index of the element's width, zero-extended
+        uint32_t rawIdx = 0;
+        const byte *ip = idxData.data() + (size_t)i * mf.indexByteStride;
+        if(ip + mf.indexByteStride <= idxData.end())
+        {
+          if(mf.indexByteStride == 4)
+            memcpy(&rawIdx, ip, 4);
+          else if(mf.indexByteStride == 2)
+          {
+            uint16_t v;
+            memcpy(&v, ip, 2);
+            rawIdx = v;
+          }
+          else
+          {
+            rawIdx = *ip;
+          }
+        }
+
+        bool restart = false;
+        idx = resolvePostVSIndex(rawIdx, mf, restart);
+        ve[lit("index")] = (qint64)idx;
+        if(restart)
+        {
+          ve[lit("restart")] = true;
+          verts.append(ve);
+          continue;
+        }
+
+        // read this vertex individually (indices can be scattered)
+        vtxOne = r->GetBufferData(mf.vertexResourceId,
+                                  mf.vertexByteOffset + (uint64_t)idx * mf.vertexByteStride,
+                                  mf.vertexByteStride);
+        vp = vtxOne.data();
+        if(vp + mf.vertexByteStride > vtxOne.end())
+          vp = NULL;
+      }
+      else
+      {
+        ve[lit("index")] = (qint64)idx;
+        const size_t boff = (size_t)i * mf.vertexByteStride;
+        if(boff + mf.vertexByteStride <= vtxBlock.size())
+          vp = vtxBlock.data() + boff;
+      }
+
+      if(vp)
+      {
+        QJsonArray pos;
+        if(decodeResourceFormatElement(vp, mf.format, pos))
+          ve[lit("position")] = pos;
+        else
+          ve[lit("positionHex")] =
+              QString::fromLatin1(QByteArray((const char *)vp, (int)mf.vertexByteStride).toHex().constData());
+      }
+      verts.append(ve);
+    }
+
+    o[lit("offset")] = (qint64)offset;
+    o[lit("returned")] = verts.size();
+    o[lit("truncated")] = (offset + rows < mf.numIndices);
+    o[lit("vertices")] = verts;
+  });
+
+  return o;
+}
+
 static QJsonObject tool_list_resources(ICaptureContext &ctx, QObject *anchor,
                                        const QJsonObject &args, bool &isError)
 {
@@ -4306,6 +4611,28 @@ QJsonArray MCPServer::toolDefinitions()
   }
 
   {
+    QJsonObject props;
+    props[lit("stage")] = prop(lit("string"), lit("Which post-transform output: 'vsout' (vertex "
+                                                  "shader output, default) or 'gsout' "
+                                                  "(geometry/tessellation output)."));
+    props[lit("instance")] = prop(lit("integer"), lit("Instance to fetch for instanced draws "
+                                                      "(default 0)."));
+    props[lit("view")] = prop(lit("integer"), lit("Multiview view index (default 0)."));
+    props[lit("offset")] = prop(lit("integer"), lit("First output vertex/index to return (default "
+                                                    "0)."));
+    props[lit("count")] = prop(lit("integer"), lit("Number of output vertices to return (default "
+                                                   "64, max 1024)."));
+    tools.append(toolDef(
+        lit("get_postvs_data"),
+        lit("Read the post-transform (post-vertex/geometry-shader) mesh output at the current draw: "
+            "the decoded position stream the shader produced (clip-space SV_Position, in draw "
+            "order, resolving the output index buffer), plus topology, output vertex count, stride "
+            "and position format. This is the data behind the Mesh Viewer's VS Out / GS Out. Vertex "
+            "count is capped; reports whether the result was truncated."),
+        props));
+  }
+
+  {
     QJsonObject props = pagingProps(lit("resources"));
     props[lit("type")] = prop(lit("string"), lit("Optional resource type filter (e.g. Texture, "
                                                   "Buffer, Shader), case-insensitive."));
@@ -4565,6 +4892,8 @@ bool MCPServer::callTool(const QString &name, const QJsonObject &args, QJsonObje
     payload = tool_get_pixel_history(m_Ctx, this, args, isError);
   else if(name == lit("decode_buffer"))
     payload = tool_decode_buffer(m_Ctx, this, args, isError);
+  else if(name == lit("get_postvs_data"))
+    payload = tool_get_postvs_data(m_Ctx, this, args, isError);
   else if(name == lit("list_resources"))
     payload = tool_list_resources(m_Ctx, this, args, isError);
   else if(name == lit("list_textures"))
