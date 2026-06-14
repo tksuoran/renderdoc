@@ -746,6 +746,7 @@
     <ClCompile Include="Code\CaptureContext.cpp" />
     <ClCompile Include="Code\mcp\MCPServer.cpp" />
     <ClCompile Include="Code\mcp\MCPTools.cpp" />
+    <ClCompile Include="Code\mcp\MCPTargetControl.cpp" />
     <ClCompile Include="Styles\RDStyle\RDStyle.cpp" />
     <ClCompile Include="Styles\StyleData.cpp" />
     <ClCompile Include="Styles\RDTweakedNativeStyle\RDTweakedNativeStyle.cpp" />
@@ -1044,6 +1045,7 @@
       <Message>MOC %(Filename).h</Message>
       <Outputs>$(IntDir)generated\moc_%(Filename).cpp</Outputs>
     </CustomBuild>
+    <ClInclude Include="Code\mcp\MCPTargetControl.h" />
     <ClInclude Include="Code\ReplayManager.h" />
     <ClInclude Include="Code\ScintillaSyntax.h" />
     <CustomBuild Include="Widgets\BufferFormatSpecifier.h">

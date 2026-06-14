@@ -31,6 +31,7 @@
 
 struct ICaptureContext;
 class MCPServerThread;
+class MCPTargetControl;
 class QJsonObject;
 class QJsonArray;
 class QJsonValue;
@@ -61,6 +62,10 @@ public:
   bool isListening() const;
   int port() const { return m_Port; }
 
+  // The headless target-control connection used by the process attach / capture tools. Owned by
+  // the server for its whole lifetime; not connected until an attach_to_process call succeeds.
+  MCPTargetControl *targetControl() { return m_Target; }
+
   // Returns true if an Authorization header is required (a bearer token was loaded).
   bool authRequired() const { return !m_AuthToken.isEmpty(); }
   // Constant-time check of a presented bearer token against the configured one.
@@ -87,6 +92,7 @@ private:
   int m_Port;
   QString m_AuthToken;
   MCPServerThread *m_Thread = NULL;
+  MCPTargetControl *m_Target = NULL;
 
   // Serialises tool execution so concurrent requests don't race the shared replay controller.
   QMutex m_ToolMutex;

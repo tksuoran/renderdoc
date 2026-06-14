@@ -33,7 +33,9 @@
 #include <QStringList>
 #include "Code/Interface/QRDInterface.h"
 #include "Code/QRDUtils.h"
+#include "Code/qprocessinfo.h"
 #include "MCPServer.h"
+#include "MCPTargetControl.h"
 
 /////////////////////////////////////////////////////////////////////////////////////////////
 // small helpers
@@ -793,6 +795,237 @@ static QJsonObject tool_get_debug_messages(ICaptureContext &ctx, QObject *anchor
 }
 
 /////////////////////////////////////////////////////////////////////////////////////////////
+// process attach / capture tools
+//
+// Unlike the inspection tools above (which read the open replay capture), these drive the capture
+// side: enumerating processes, injecting RenderDoc into one, and triggering captures over a
+// headless target-control connection owned by MCPServer (see MCPTargetControl). 'server' is used
+// both as the GUIInvoke anchor and to reach that connection.
+
+static QJsonObject tool_list_processes(MCPServer *server, const QJsonObject &args, bool &isError)
+{
+  (void)isError;
+
+  int offset = 0, limit = 0;
+  readPaging(args, 200, offset, limit);
+  const QString nameFilter = args.value(lit("filter")).toString();
+
+  // QProcessInfo::enumerate touches OS process/window APIs; run it on the UI thread, as the
+  // Inject-into-Process dialog does.
+  QProcessList processes;
+  GUIInvoke::blockcall(server, [&]() { processes = QProcessInfo::enumerate(); });
+
+  QJsonArray arr;
+  int matched = 0;
+  for(const QProcessInfo &p : processes)
+  {
+    if(!nameFilter.isEmpty() && !p.name().contains(nameFilter, Qt::CaseInsensitive))
+      continue;
+
+    if(matched >= offset && arr.size() < limit)
+    {
+      QJsonObject o;
+      o[lit("pid")] = (qint64)p.pid();
+      o[lit("name")] = p.name();
+      if(!p.windowTitle().isEmpty())
+        o[lit("windowTitle")] = p.windowTitle();
+      if(!p.commandLine().isEmpty())
+        o[lit("commandLine")] = p.commandLine();
+      arr.append(o);
+    }
+    matched++;
+  }
+
+  QJsonObject o;
+  o[lit("total")] = matched;
+  o[lit("offset")] = offset;
+  o[lit("limit")] = limit;
+  o[lit("returned")] = arr.size();
+  o[lit("processes")] = arr;
+  return o;
+}
+
+static QJsonObject tool_attach_to_process(MCPServer *server, ICaptureContext &ctx,
+                                          const QJsonObject &args, bool &isError)
+{
+  if(!args.contains(lit("pid")))
+  {
+    isError = true;
+    return errorObj(lit("Missing required argument 'pid'."));
+  }
+
+  const uint32_t pid = (uint32_t)args.value(lit("pid")).toDouble();
+  if(pid == 0)
+  {
+    isError = true;
+    return errorObj(lit("Invalid 'pid'."));
+  }
+
+  // gate on the same setting that governs the Inject-into-Process UI, and build the capture path
+  bool allowed = false;
+  QString capturefile;
+  GUIInvoke::blockcall(server, [&]() {
+    allowed = ctx.Config().AllowProcessInject;
+    capturefile = ctx.TempCaptureFilename(QFormatStr("process_%1").arg(pid));
+  });
+
+  if(!allowed)
+  {
+    isError = true;
+    return errorObj(lit("Process injection is disabled. Enable \"Allow process injection\" in "
+                        "RenderDoc Settings (Core) before using attach_to_process."));
+  }
+
+  MCPTargetControl *target = server->targetControl();
+  if(target->isConnected())
+  {
+    MCPTargetControl::Status s = target->status();
+    isError = true;
+    return errorObj(QFormatStr("Already attached to %1 [PID %2]. Call detach_process first.")
+                        .arg(s.target)
+                        .arg(s.pid));
+  }
+
+  // inject RenderDoc into the running process. waitForExit=false returns once injection completes,
+  // yielding the ident the target now listens on for control.
+  CaptureOptions opts;
+  RENDERDOC_GetDefaultCaptureOptions(&opts);
+
+  rdcarray<EnvironmentModification> env;
+  ExecuteResult res = RENDERDOC_InjectIntoProcess(pid, env, capturefile, opts, false);
+
+  if(res.result.code != ResultCode::Succeeded)
+  {
+    isError = true;
+    return errorObj(
+        QFormatStr("Failed to inject into PID %1: %2").arg(pid).arg(qs(res.result.Message())));
+  }
+
+  QString error;
+  if(!target->connect(res.ident, lit("renderdoc-mcp"), error))
+  {
+    isError = true;
+    return errorObj(
+        QFormatStr("Injected into PID %1 but could not establish a control connection: %2")
+            .arg(pid)
+            .arg(error));
+  }
+
+  MCPTargetControl::Status s = target->status();
+  QJsonObject o;
+  o[lit("ok")] = true;
+  o[lit("attached")] = true;
+  o[lit("pid")] = (qint64)(s.pid ? s.pid : pid);
+  o[lit("target")] = s.target;
+  if(!s.api.isEmpty())
+    o[lit("api")] = s.api;
+  return o;
+}
+
+static QJsonObject tool_get_attach_status(MCPServer *server, bool &isError)
+{
+  (void)isError;
+
+  MCPTargetControl::Status s = server->targetControl()->status();
+
+  QJsonObject o;
+  o[lit("attached")] = s.connected;
+  if(s.connected)
+  {
+    o[lit("pid")] = (qint64)s.pid;
+    o[lit("target")] = s.target;
+    if(!s.api.isEmpty())
+      o[lit("api")] = s.api;
+    o[lit("apiPresenting")] = s.apiPresenting;
+    o[lit("apiSupported")] = s.apiSupported;
+    o[lit("captureCount")] = s.captureCount;
+  }
+  return o;
+}
+
+static QJsonObject tool_detach_process(MCPServer *server, bool &isError)
+{
+  (void)isError;
+
+  MCPTargetControl *target = server->targetControl();
+  const bool was = target->isConnected();
+  target->disconnect();
+
+  QJsonObject o;
+  o[lit("ok")] = true;
+  o[lit("wasAttached")] = was;
+  return o;
+}
+
+static QJsonObject tool_trigger_capture(MCPServer *server, ICaptureContext &ctx,
+                                        const QJsonObject &args, bool &isError)
+{
+  MCPTargetControl *target = server->targetControl();
+  if(!target->isConnected())
+  {
+    isError = true;
+    return errorObj(lit("Not attached to any process. Call attach_to_process first."));
+  }
+
+  uint32_t numFrames = (uint32_t)args.value(lit("numFrames")).toInt(1);
+  if(numFrames < 1)
+    numFrames = 1;
+
+  int timeoutMs = args.value(lit("timeoutMs")).toInt(10000);
+  if(timeoutMs < 100)
+    timeoutMs = 100;
+  if(timeoutMs > 60000)
+    timeoutMs = 60000;
+
+  const bool autoOpen = args.value(lit("open")).toBool(false);
+
+  QList<MCPTargetControl::Capture> caps;
+  bool timedOut = false;
+  QString error;
+  if(!target->triggerCapture(numFrames, timeoutMs, caps, timedOut, error))
+  {
+    isError = true;
+    return errorObj(error);
+  }
+
+  QJsonArray arr;
+  for(const MCPTargetControl::Capture &c : caps)
+  {
+    QJsonObject o;
+    o[lit("captureId")] = (qint64)c.captureId;
+    o[lit("frameNumber")] = (qint64)c.frameNumber;
+    o[lit("path")] = c.path;
+    if(!c.api.isEmpty())
+      o[lit("api")] = c.api;
+    o[lit("byteSize")] = (qint64)c.byteSize;
+    o[lit("local")] = c.local;
+    arr.append(o);
+  }
+
+  // optionally open the most recent capture in the live replay view. Done asynchronously so we
+  // don't block the worker on the (potentially lengthy) load; it replaces any open capture.
+  QString openPath;
+  if(autoOpen && !caps.isEmpty() && caps.back().local && !caps.back().path.isEmpty())
+    openPath = caps.back().path;
+
+  if(!openPath.isEmpty())
+  {
+    GUIInvoke::call(server, [&ctx, openPath]() {
+      ctx.LoadCapture(openPath, ctx.Config().DefaultReplayOptions, openPath, true, true);
+    });
+  }
+
+  QJsonObject o;
+  o[lit("triggered")] = true;
+  o[lit("timedOut")] = timedOut;
+  o[lit("returned")] = arr.size();
+  o[lit("captures")] = arr;
+  if(!openPath.isEmpty())
+    o[lit("openRequested")] = openPath;
+  return o;
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////
 // tool catalog
 
 static QJsonObject prop(const QString &type, const QString &desc)
@@ -933,6 +1166,55 @@ QJsonArray MCPServer::toolDefinitions()
                        lit("List validation/debug messages recorded in the loaded capture."),
                        pagingProps(lit("messages"))));
 
+  // process attach / capture tools
+
+  {
+    QJsonObject props = pagingProps(lit("processes"));
+    props[lit("filter")] = prop(lit("string"), lit("Optional case-insensitive substring to match "
+                                                   "against the process name."));
+    tools.append(toolDef(lit("list_processes"),
+                         lit("List running processes on the local machine (pid, name, window title, "
+                             "command line) that RenderDoc could attach to."),
+                         props));
+  }
+
+  {
+    QJsonObject props;
+    props[lit("pid")] = prop(lit("integer"), lit("The process ID to inject RenderDoc into (from "
+                                                 "list_processes)."));
+    tools.append(toolDef(
+        lit("attach_to_process"),
+        lit("Inject RenderDoc into a running process by PID and open a control connection to it so "
+            "captures can be triggered. Requires \"Allow process injection\" to be enabled in "
+            "RenderDoc settings. Only one process can be attached at a time."),
+        props, QStringList() << lit("pid")));
+  }
+
+  tools.append(toolDef(lit("get_attach_status"),
+                       lit("Report whether RenderDoc is currently attached to a process, including "
+                           "the target name, PID, API in use, and how many captures it has produced."),
+                       QJsonObject()));
+
+  tools.append(toolDef(lit("detach_process"),
+                       lit("Close the control connection to the attached process. The target "
+                           "application keeps running."),
+                       QJsonObject()));
+
+  {
+    QJsonObject props;
+    props[lit("numFrames")] = prop(lit("integer"), lit("How many frames to capture (default 1)."));
+    props[lit("timeoutMs")] = prop(lit("integer"), lit("How long to wait for the capture to be "
+                                                       "produced, in ms (default 10000, max 60000)."));
+    props[lit("open")] = prop(lit("boolean"), lit("If true, open the resulting capture in "
+                                                  "RenderDoc's replay view (replaces any capture "
+                                                  "currently open)."));
+    tools.append(toolDef(
+        lit("trigger_capture"),
+        lit("Trigger a frame capture on the attached process and wait for the resulting capture "
+            "file. The process must be presenting frames. Returns the capture file path(s)."),
+        props));
+  }
+
   return tools;
 }
 
@@ -972,6 +1254,16 @@ bool MCPServer::callTool(const QString &name, const QJsonObject &args, QJsonObje
     payload = tool_disassemble_shader(m_Ctx, this, args, isError);
   else if(name == lit("get_debug_messages"))
     payload = tool_get_debug_messages(m_Ctx, this, args, isError);
+  else if(name == lit("list_processes"))
+    payload = tool_list_processes(this, args, isError);
+  else if(name == lit("attach_to_process"))
+    payload = tool_attach_to_process(this, m_Ctx, args, isError);
+  else if(name == lit("get_attach_status"))
+    payload = tool_get_attach_status(this, isError);
+  else if(name == lit("detach_process"))
+    payload = tool_detach_process(this, isError);
+  else if(name == lit("trigger_capture"))
+    payload = tool_trigger_capture(this, m_Ctx, args, isError);
   else
     return false;
 

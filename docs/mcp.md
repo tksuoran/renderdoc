@@ -22,12 +22,14 @@ The implementation lives in [`qrenderdoc/Code/mcp/`](../qrenderdoc/Code/mcp/):
 
 The MCP server is an **in-process bridge** between the live RenderDoc session and an AI agent.
 When enabled, `qrenderdoc` listens on `127.0.0.1:7398` (configurable) and speaks the MCP
-Streamable-HTTP transport. The agent gets a set of read-only tools that mirror the data the
-user is already looking at: the loaded capture, the action/event tree, pipeline state at the
-current event, resources, shaders, and the validation log.
+Streamable-HTTP transport. The agent gets a set of tools that mirror the data the user is
+already looking at: the loaded capture, the action/event tree, pipeline state at the current
+event, resources, shaders, and the validation log. The inspection tools are read-only; a small,
+separately-gated group can also attach to a running process and trigger new captures (see
+[Process attach & capture](#process-attach--capture)).
 
-Crucially, the server operates on **the capture the human already has open**. There is no
-separate replay process and no second copy of the capture — `set_event` moves the *live* UI
+Crucially, the inspection tools operate on **the capture the human already has open**. There is
+no separate replay process and no second copy of the capture — `set_event` moves the *live* UI
 (Event Browser and all viewers), so the user and the agent stay on the same event. This makes
 it well suited to collaborative debugging: the user drives RenderDoc, the agent reads the same
 state and answers questions about it.
@@ -38,8 +40,9 @@ state and answers questions about it.
   runtime to install or version-match.
 - **Zero setup against a running session** — point an MCP client at the port and the currently
   open capture is immediately inspectable.
-- **Safe by default** — off unless explicitly enabled; binds to localhost only; read-only
-  except for navigation (`set_event`); optional bearer-token auth.
+- **Safe by default** — off unless explicitly enabled; binds to localhost only; inspection is
+  read-only apart from navigation (`set_event`); process injection is additionally gated behind
+  RenderDoc's existing "Allow process injection" setting; optional bearer-token auth.
 - **Consistent state** — all capture access is marshalled onto the correct thread (UI thread
   for cached data, replay thread for replay-controller queries) and tool execution is
   serialised, so concurrent requests can't race the single shared replay controller.
@@ -57,9 +60,9 @@ good at:
 | Agent transport | **Native MCP** (JSON-RPC over HTTP) | **CLI only** — agent shells out to `rdx.bat` / `bin/rdx`; no MCP transport |
 | What it drives | The **live, already-open** capture in the GUI | Its **own** headless replay session(s) it opens from `.rdc` files |
 | Dependencies | None beyond Qt | Bundles a full Python + `renderdoc.pyd` runtime |
-| Surface area | 14 read-only inspection tools | ~196 `rd.*` tools (read, write, debug, perf, export, remote) |
-| Capture source | Whatever the user opened | `rd.capture.open_file` / `open_replay`, incl. remote/Android |
-| Mutation | Navigation only (`set_event`) | Shader edit/replace, resource rename, capture trigger, etc. |
+| Surface area | 19 tools (inspection + process attach/capture) | ~196 `rd.*` tools (read, write, debug, perf, export, remote) |
+| Capture source | The open capture; or inject into a running **local** process to make new captures | `rd.capture.open_file` / `open_replay`, incl. remote/Android |
+| Mutation | Navigation (`set_event`); opt-in process injection + capture trigger | Shader edit/replace, resource rename, capture trigger, etc. |
 | Sessions | Single (the open one) | Multiple isolated daemon contexts, warm resume |
 | Best at | Collaborative, interactive inspection alongside a human | Headless/scripted automation and deep programmatic analysis |
 
@@ -117,6 +120,27 @@ time.
    state at that event.
 5. `get_debug_messages` — review API validation output.
 
+### Attaching to a running process
+
+Besides inspecting an open capture, the agent can inject RenderDoc into a running application and
+capture frames from it. This is the capture-side counterpart to the inspection tools and is
+**gated separately**:
+
+1. Enable **Core → "Allow process injection"** in RenderDoc settings (`AllowProcessInject`).
+   `attach_to_process` refuses with an error until this is on. This is the same setting that
+   governs the **Inject into Process** dialog, so the MCP path never bypasses the user's choice.
+2. `list_processes` — enumerate running processes (pid / name / window title / command line).
+3. `attach_to_process` with a `pid` — injects RenderDoc and opens a control connection. Only one
+   process can be attached at a time.
+4. `get_attach_status` — confirm the connection, the target name/PID, the API in use, and whether
+   it is presenting (capturable).
+5. `trigger_capture` — capture a frame once the app is presenting; returns the capture file
+   path(s). Pass `open: true` to load the result into the replay view.
+6. `detach_process` — close the control connection. The target application keeps running.
+
+Injection is a Windows capability (the platform this fork targets); on other platforms only
+launch-and-capture exists, which these tools do not cover.
+
 ### Limits and behaviour
 
 - Request bodies are capped at 8 MiB; header block at 64 KiB.
@@ -133,9 +157,11 @@ time.
 
 ## Reference for current capabilities
 
-All 14 tools are **read-only** except `set_event`, which only changes the navigation position.
-Resource IDs are exchanged as their string form (e.g. `"ResourceId::1234"`) produced by the
-`list_*` tools and accepted back by `get_resource`.
+The 14 inspection tools are **read-only** except `set_event`, which only changes the navigation
+position. The 5 [process attach & capture](#process-attach--capture) tools are the exception:
+they inject into and capture from a running process. Resource IDs are exchanged as their string
+form (e.g. `"ResourceId::1234"`) produced by the `list_*` tools and accepted back by
+`get_resource`.
 
 ### Capture & frame
 
@@ -184,6 +210,21 @@ Resource IDs are exchanged as their string form (e.g. `"ResourceId::1234"`) prod
 |---|---|---|
 | `get_debug_messages` | `offset`, `limit` | API validation/debug messages in the capture: event ID, category, severity, source, message ID, description. |
 
+### Process attach & capture
+
+These drive the capture side rather than the open replay. `attach_to_process` requires
+RenderDoc's **"Allow process injection"** setting; the others operate on the single headless
+target-control connection it establishes. See [Attaching to a running
+process](#attaching-to-a-running-process).
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `list_processes` | `offset`, `limit`, `filter` | Running local processes: pid, name, window title, command line. `filter` is a case-insensitive substring on the name. |
+| `attach_to_process` | `pid` *(required)* | Injects RenderDoc into the process and opens a control connection. Returns the target name, PID and API. Errors if injection is disabled or a process is already attached. |
+| `get_attach_status` | — | `attached` flag and, when attached, the target name, PID, API, whether it is presenting/capturable, and how many captures it has produced. |
+| `trigger_capture` | `numFrames`, `timeoutMs`, `open` | Triggers a capture and waits (up to `timeoutMs`, default 10 s, max 60 s) for the resulting file(s); returns capture id / frame / path / size per capture, and `timedOut` if none arrived. `open: true` loads the newest into the replay view (replacing any open capture). |
+| `detach_process` | — | Closes the control connection; the target application keeps running. Returns `wasAttached`. |
+
 ### Protocol surface
 
 Beyond tools, the server implements the MCP `initialize` handshake (advertising
@@ -194,10 +235,10 @@ silently accepts `notifications/*`.
 
 ## Currently missing features / future improvements
 
-The current tool set (iteration 1) is deliberately scoped to **read-only inspection of static
-state**. The gaps below are organised roughly by effort/value; the right-hand notes reference
-the corresponding `rdx-tools` capabilities, which prove these are reachable through the same
-RenderDoc API surface.
+The tool set is still focused on **inspection of an open capture**, now joined by a first
+capture-side capability (process attach + `trigger_capture`). The gaps below are organised
+roughly by effort/value; the right-hand notes reference the corresponding `rdx-tools`
+capabilities, which prove these are reachable through the same RenderDoc API surface.
 
 ### Data readback (highest value, currently absent)
 
@@ -264,12 +305,19 @@ the user can see in the Pipeline State viewer but the agent currently cannot:
 
 ### Reach beyond a single open capture
 
-- **Open a capture** from a path (rather than only inspecting what the user opened), and
-  **remote / Android** capture management — connect to a remote server, list targets, launch
-  apps, trigger/queue/copy captures. *(cf. `rd.remote.*`, `rd.capture.open_*`)* This is a
-  larger philosophical step: it moves the server from "inspect the live session" toward
-  "drive RenderDoc headlessly", which is squarely `rdx-tools`' territory and may be better left
-  to it.
+Process attach + `trigger_capture` cover the local inject-and-capture case. What remains:
+
+- **Launch-and-capture** — start an executable under RenderDoc (`ExecuteAndInject`) rather than
+  only injecting into an already-running PID; this is also the only capture path on non-Windows.
+- **Capture/replay options** — `attach_to_process` uses RenderDoc's default capture options and
+  an empty environment; exposing capture options, environment modifications, and queued/delayed
+  captures (`QueueCapture`, frame number) would match the Live Capture UI.
+- **Remote / Android** capture management — connect to a remote server, list targets, launch
+  apps, copy/delete remote captures. *(cf. `rd.remote.*`, `rd.capture.open_*`)* This is a larger
+  step toward "drive RenderDoc headlessly", which is squarely `rdx-tools`' territory and may be
+  better left to it.
+- **Open an arbitrary `.rdc` from a path** for inspection, rather than only the capture the user
+  opened or one just triggered. *(cf. `rd.capture.open_file`)*
 
 ### Protocol & ergonomics
 
@@ -284,9 +332,15 @@ the user can see in the Pipeline State viewer but the agent currently cannot:
 
 ### Non-goals / cautions
 
-- **Mutation requires care.** Everything except `set_event` is read-only today, which keeps the
-  trust model simple. Any write capability (shader replace, resource rename) should be gated
-  behind explicit opt-in and clear consent, since the agent is acting on the user's live
-  session.
+- **Mutation requires care.** Inspection is read-only apart from `set_event`. The capture-side
+  tools are the exception and are why `attach_to_process` is gated behind the existing
+  `AllowProcessInject` setting — injection modifies another running process. Any further write
+  capability (shader replace, resource rename) should likewise be gated behind explicit opt-in
+  and clear consent, since the agent is acting on the user's live session.
+- **`trigger_capture` can replace the open capture.** With `open: true` it loads the new capture
+  into the replay view, displacing whatever the user had open — kept opt-in (default off) for
+  that reason.
 - **Single shared replay controller.** Tool execution is already serialised behind a mutex;
   any new long-running tool (e.g. shader debugging) must respect that to avoid stalling the UI.
+  The target-control connection runs on its own pump thread, independent of the replay
+  controller.

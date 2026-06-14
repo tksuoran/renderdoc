@@ -23,6 +23,7 @@
  ******************************************************************************/
 
 #include "MCPServer.h"
+#include "MCPTargetControl.h"
 #include <QDebug>
 #include <QDir>
 #include <QFile>
@@ -322,11 +323,17 @@ MCPServer::MCPServer(ICaptureContext &ctx, int port, QObject *parent)
                "authentication disabled (localhost only)";
   else
     qInfo() << "MCP server: bearer-token authentication enabled";
+
+  m_Target = new MCPTargetControl();
 }
 
 MCPServer::~MCPServer()
 {
   stop();
+
+  // disconnects any attached process and joins the pump thread
+  delete m_Target;
+  m_Target = NULL;
 }
 
 bool MCPServer::start()

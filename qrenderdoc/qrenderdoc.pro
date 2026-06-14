@@ -416,8 +416,10 @@ HEADERS += 3rdparty/flowlayout/FlowLayout.h
 # Add MCP server
 
 SOURCES += Code/mcp/MCPServer.cpp \
-    Code/mcp/MCPTools.cpp
-HEADERS += Code/mcp/MCPServer.h
+    Code/mcp/MCPTools.cpp \
+    Code/mcp/MCPTargetControl.cpp
+HEADERS += Code/mcp/MCPServer.h \
+    Code/mcp/MCPTargetControl.h
 
 # Add pythoncapi-compat
 

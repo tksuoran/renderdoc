@@ -132,6 +132,9 @@
     <ClCompile Include="Code\mcp\MCPTools.cpp">
       <Filter>Code\mcp</Filter>
     </ClCompile>
+    <ClCompile Include="Code\mcp\MCPTargetControl.cpp">
+      <Filter>Code\mcp</Filter>
+    </ClCompile>
     <ClCompile Include="Widgets\TextureGoto.cpp">
       <Filter>Widgets</Filter>
     </ClCompile>
@@ -1102,6 +1105,9 @@
     </ClInclude>
     <ClInclude Include="Code\ReplayManager.h">
       <Filter>Code</Filter>
+    </ClInclude>
+    <ClInclude Include="Code\mcp\MCPTargetControl.h">
+      <Filter>Code\mcp</Filter>
     </ClInclude>
     <ClInclude Include="$(IntDir)generated\ui_PythonShell.h">
       <Filter>Generated Files</Filter>

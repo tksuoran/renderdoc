@@ -12,6 +12,8 @@ can ask what capture is loaded and inspect its contents.
   `tools/call`). Transport is HTTP POST; JSON is built with Qt's `QJsonDocument`/`QJsonObject`
   (no third-party dependencies — Qt Network is already linked).
 - `MCPTools.cpp` — the tool catalog and per-tool handlers.
+- `MCPTargetControl.{h,cpp}` — a headless target-control connection (and its pump thread) to a
+  process that has had RenderDoc injected, backing the process attach / capture tools.
 
 ## Enabling it
 
@@ -44,12 +46,21 @@ All capture access is marshalled off the worker thread:
 `set_event` calls `ICaptureContext::SetEventID`, moving the **live UI** to the selected event so
 subsequent state queries are consistent (RenderDoc has a single shared replay controller).
 
-## Tools (iteration 1 — read-only inspection)
+## Tools
 
+Read-only inspection of the open capture:
 `list_captures`, `get_capture_info`, `get_frame_info`, `get_api_properties`,
 `get_action_tree` (paginated), `set_event`, `get_pipeline_state`, `list_resources`,
 `list_textures`, `list_buffers`, `get_resource`, `get_shader`, `disassemble_shader`,
 `get_debug_messages`.
 
+Process attach / capture (capture side): `list_processes`, `attach_to_process`,
+`get_attach_status`, `trigger_capture`, `detach_process`. `attach_to_process` injects RenderDoc
+into a PID and is gated behind the `AllowProcessInject` config setting (the same one that governs
+the Inject-into-Process UI); the connection is owned by `MCPTargetControl` on its own pump
+thread.
+
 Resource ids are exchanged as the string form (e.g. `"ResourceId::1234"`) produced by the
 `list_*` tools and accepted back by `get_resource`.
+
+See [`docs/mcp.md`](../../../docs/mcp.md) for the full reference.
