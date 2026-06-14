@@ -52,13 +52,18 @@ Read-only inspection of the open capture:
 `list_captures`, `get_capture_info`, `get_frame_info`, `get_api_properties`,
 `get_action_tree` (paginated), `set_event`, `get_pipeline_state`, `get_vertex_input`,
 `get_viewports_scissors`, `get_rasterizer_state`, `get_blend_state`, `get_depth_stencil_state`,
-`get_resource_bindings`, `get_constant_buffers`, `list_resources`, `list_textures`,
-`list_buffers`, `get_resource`, `get_shader`, `disassemble_shader`, `get_debug_messages`.
+`get_resource_bindings`, `get_constant_buffers`, `get_multisample_state`, `get_resource_states`,
+`get_push_constants`, `get_root_signature`, `list_resources`, `list_textures`, `list_buffers`,
+`get_resource`, `get_shader`, `disassemble_shader`, `get_debug_messages`.
 
 The `get_*` pipeline-state tools beyond `get_pipeline_state` expose the per-stage detail of the
-Pipeline State viewer tabs (vertex input, viewports/scissors, rasterizer, blend, depth-stencil,
-resource bindings, constant buffers) as **metadata only** — ids, slots, formats and sizes, never
-GPU data contents. `get_resource_bindings` / `get_constant_buffers` take a `stage` argument.
+Pipeline State viewer tabs as **metadata only** — ids, slots, formats and sizes, never GPU data
+contents. Most read the API-agnostic `PipeState` (vertex input, viewports/scissors, rasterizer,
+blend, depth-stencil, resource bindings, constant buffers); `get_resource_bindings` /
+`get_constant_buffers` take a `stage` argument. The last four reach into the API-specific pipeline
+state for what `PipeState` abstracts away: `get_multisample_state` (MSAA, all APIs),
+`get_resource_states` (Vulkan image layouts / D3D12 resource states), `get_push_constants` (Vulkan
+push constants / D3D12 root constants) and `get_root_signature` (D3D12 only).
 
 Process attach / connect / capture (capture side): `list_processes`, `attach_to_process`,
 `list_targets`, `connect_to_target`, `get_attach_status`, `trigger_capture`, `detach_process`.

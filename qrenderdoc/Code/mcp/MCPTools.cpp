@@ -884,6 +884,347 @@ static QJsonObject tool_get_constant_buffers(ICaptureContext &ctx, QObject *anch
   return o;
 }
 
+/////////////////////////////////////////////////////////////////////////////////////////////
+// API-specific pipeline state tools
+//
+// The tools above read the API-agnostic PipeState. The state below has no unified accessor because
+// it is API-specific - multisample/MSAA detail, push constants vs D3D12 root constants, the D3D12
+// root signature / descriptor heaps, and Vulkan image-layout / D3D12 resource (barrier) states. So
+// these reach into the active API's pipeline state via ctx.CurXPipelineState() (only one is
+// non-NULL for a given capture). Still metadata only - no GPU data contents are read back.
+
+static QJsonObject tool_get_multisample_state(ICaptureContext &ctx, QObject *anchor, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  QJsonObject o;
+  GUIInvoke::blockcall(anchor, [&]() {
+    o[lit("eventId")] = (qint64)ctx.CurEvent();
+    o[lit("api")] = ToQStr(ctx.APIProps().pipelineType);
+
+    if(const VKPipe::State *vk = ctx.CurVulkanPipelineState())
+    {
+      o[lit("rasterSamples")] = (qint64)vk->multisample.rasterSamples;
+      o[lit("sampleShadingEnable")] = vk->multisample.sampleShadingEnable;
+      o[lit("minSampleShading")] = vk->multisample.minSampleShading;
+      o[lit("sampleMask")] = (qint64)vk->multisample.sampleMask;
+      o[lit("alphaToCoverage")] = vk->colorBlend.alphaToCoverageEnable;
+      o[lit("alphaToOne")] = vk->colorBlend.alphaToOneEnable;
+    }
+    else if(const D3D12Pipe::State *d12 = ctx.CurD3D12PipelineState())
+    {
+      o[lit("sampleMask")] = (qint64)d12->rasterizer.sampleMask;
+      o[lit("forcedSampleCount")] = (qint64)d12->rasterizer.state.forcedSampleCount;
+      o[lit("alphaToCoverage")] = d12->outputMerger.blendState.alphaToCoverage;
+    }
+    else if(const D3D11Pipe::State *d11 = ctx.CurD3D11PipelineState())
+    {
+      o[lit("multisampleEnable")] = d11->rasterizer.state.multisampleEnable;
+      o[lit("antialiasedLines")] = d11->rasterizer.state.antialiasedLines;
+      o[lit("forcedSampleCount")] = (qint64)d11->rasterizer.state.forcedSampleCount;
+      o[lit("sampleMask")] = (qint64)d11->outputMerger.blendState.sampleMask;
+      o[lit("alphaToCoverage")] = d11->outputMerger.blendState.alphaToCoverage;
+    }
+    else if(const GLPipe::State *gl = ctx.CurGLPipelineState())
+    {
+      o[lit("multisampleEnable")] = gl->rasterizer.state.multisampleEnable;
+      o[lit("sampleShading")] = gl->rasterizer.state.sampleShading;
+      o[lit("minSampleShadingRate")] = gl->rasterizer.state.minSampleShadingRate;
+      o[lit("sampleMask")] = gl->rasterizer.state.sampleMask;
+      o[lit("sampleMaskValue")] = (qint64)gl->rasterizer.state.sampleMaskValue;
+      o[lit("sampleCoverage")] = gl->rasterizer.state.sampleCoverage;
+      o[lit("sampleCoverageValue")] = gl->rasterizer.state.sampleCoverageValue;
+      o[lit("sampleCoverageInvert")] = gl->rasterizer.state.sampleCoverageInvert;
+      o[lit("alphaToCoverage")] = gl->rasterizer.state.alphaToCoverage;
+    }
+  });
+  return o;
+}
+
+static QJsonObject tool_get_resource_states(ICaptureContext &ctx, QObject *anchor,
+                                            const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  int offset = 0, limit = 0;
+  readPaging(args, 200, offset, limit);
+
+  QJsonObject o;
+  GUIInvoke::blockcall(anchor, [&]() {
+    o[lit("eventId")] = (qint64)ctx.CurEvent();
+    o[lit("api")] = ToQStr(ctx.APIProps().pipelineType);
+
+    QJsonArray arr;
+    int total = 0;
+
+    if(const VKPipe::State *vk = ctx.CurVulkanPipelineState())
+    {
+      total = vk->images.count();
+      for(int i = offset; i < vk->images.count() && arr.size() < limit; i++)
+      {
+        const VKPipe::ImageData &img = vk->images[i];
+        QJsonObject r;
+        r[lit("resource")] = resIdStr(img.resourceId);
+        r[lit("resourceName")] = qs(ctx.GetResourceName(img.resourceId));
+        if(img.layouts.count() == 1)
+        {
+          r[lit("state")] = qs(img.layouts[0].name);
+        }
+        else
+        {
+          QJsonArray subs;
+          for(const VKPipe::ImageLayout &l : img.layouts)
+          {
+            QJsonObject sub;
+            sub[lit("state")] = qs(l.name);
+            sub[lit("baseMip")] = (qint64)l.baseMip;
+            sub[lit("numMip")] = (qint64)l.numMip;
+            sub[lit("baseLayer")] = (qint64)l.baseLayer;
+            sub[lit("numLayer")] = (qint64)l.numLayer;
+            subs.append(sub);
+          }
+          r[lit("subresourceStates")] = subs;
+        }
+        arr.append(r);
+      }
+    }
+    else if(const D3D12Pipe::State *d12 = ctx.CurD3D12PipelineState())
+    {
+      total = d12->resourceStates.count();
+      for(int i = offset; i < d12->resourceStates.count() && arr.size() < limit; i++)
+      {
+        const D3D12Pipe::ResourceData &rd = d12->resourceStates[i];
+        QJsonObject r;
+        r[lit("resource")] = resIdStr(rd.resourceId);
+        r[lit("resourceName")] = qs(ctx.GetResourceName(rd.resourceId));
+        if(rd.states.count() == 1)
+        {
+          r[lit("state")] = qs(rd.states[0].name);
+        }
+        else
+        {
+          QJsonArray subs;
+          for(const D3D12Pipe::ResourceState &st : rd.states)
+            subs.append(qs(st.name));
+          r[lit("subresourceStates")] = subs;
+        }
+        arr.append(r);
+      }
+    }
+    else
+    {
+      o[lit("supported")] = false;
+      o[lit("note")] =
+          lit("Explicit resource/barrier states are tracked only for Vulkan (image layouts) and "
+              "D3D12 (resource states).");
+    }
+
+    o[lit("total")] = total;
+    o[lit("offset")] = offset;
+    o[lit("limit")] = limit;
+    o[lit("returned")] = arr.size();
+    o[lit("resources")] = arr;
+  });
+  return o;
+}
+
+static QJsonObject tool_get_push_constants(ICaptureContext &ctx, QObject *anchor, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  static const ShaderStage stages[] = {ShaderStage::Vertex,   ShaderStage::Hull,
+                                       ShaderStage::Domain,   ShaderStage::Geometry,
+                                       ShaderStage::Pixel,    ShaderStage::Compute};
+
+  QJsonObject o;
+  GUIInvoke::blockcall(anchor, [&]() {
+    o[lit("eventId")] = (qint64)ctx.CurEvent();
+    o[lit("api")] = ToQStr(ctx.APIProps().pipelineType);
+
+    if(const VKPipe::State *vk = ctx.CurVulkanPipelineState())
+    {
+      o[lit("byteSize")] = (qint64)vk->pushconsts.size();
+
+      // the declared push-constant block layout from reflection (metadata only - no values). Push
+      // constants reflect as a non-buffer-backed constant block that is neither a specialization
+      // constant nor an inline uniform block.
+      const PipeState &pipe = ctx.CurPipelineState();
+      QJsonArray blocks;
+      for(ShaderStage stage : stages)
+      {
+        const ShaderReflection *refl = pipe.GetShaderReflection(stage);
+        if(!refl)
+          continue;
+        for(const ConstantBlock &cb : refl->constantBlocks)
+        {
+          if(cb.bufferBacked || cb.compileConstants || cb.inlineDataBytes)
+            continue;
+          QJsonObject b;
+          b[lit("stage")] = ToQStr(stage);
+          b[lit("name")] = qs(cb.name);
+          b[lit("byteSize")] = (qint64)cb.byteSize;
+          b[lit("variableCount")] = cb.variables.count();
+          blocks.append(b);
+        }
+      }
+      o[lit("blocks")] = blocks;
+    }
+    else if(const D3D12Pipe::State *d12 = ctx.CurD3D12PipelineState())
+    {
+      // D3D12's equivalent of push constants are root constants in the root signature
+      QJsonArray rc;
+      for(const D3D12Pipe::RootParam &p : d12->rootSignature.parameters)
+      {
+        if(p.constants.empty())
+          continue;
+        QJsonObject b;
+        b[lit("space")] = (qint64)p.space;
+        b[lit("register")] = (qint64)p.reg;
+        b[lit("byteSize")] = (qint64)p.constants.size();
+        b[lit("visibility")] = ToQStr(p.visibility);
+        rc.append(b);
+      }
+      o[lit("rootConstants")] = rc;
+      o[lit("note")] = lit("D3D12 push constants are root constants; see get_root_signature for the "
+                           "full root parameter layout.");
+    }
+    else
+    {
+      o[lit("supported")] = false;
+      o[lit("note")] = lit("Push constants are a Vulkan concept (and D3D12 root constants); D3D11 "
+                           "and OpenGL use uniforms instead.");
+    }
+  });
+  return o;
+}
+
+// Summarise a single D3D12 root parameter (kind inferred from which payload is populated).
+static QJsonObject d3d12RootParamJson(ICaptureContext &ctx, const D3D12Pipe::RootParam &p, int index)
+{
+  QJsonObject o;
+  o[lit("index")] = index;
+  o[lit("visibility")] = ToQStr(p.visibility);
+  if(!p.constants.empty())
+  {
+    o[lit("kind")] = lit("rootConstant");
+    o[lit("space")] = (qint64)p.space;
+    o[lit("register")] = (qint64)p.reg;
+    o[lit("byteSize")] = (qint64)p.constants.size();
+  }
+  else if(!p.tableRanges.empty())
+  {
+    o[lit("kind")] = lit("descriptorTable");
+    if(p.heap != ResourceId())
+    {
+      o[lit("heap")] = resIdStr(p.heap);
+      o[lit("heapName")] = qs(ctx.GetResourceName(p.heap));
+    }
+    QJsonArray ranges;
+    for(const D3D12Pipe::RootTableRange &rg : p.tableRanges)
+    {
+      QJsonObject r;
+      r[lit("category")] = ToQStr(rg.category);
+      r[lit("space")] = (qint64)rg.space;
+      r[lit("baseRegister")] = (qint64)rg.baseRegister;
+      r[lit("count")] = (qint64)rg.count;
+      ranges.append(r);
+    }
+    o[lit("ranges")] = ranges;
+  }
+  else
+  {
+    o[lit("kind")] = lit("rootDescriptor");
+    o[lit("space")] = (qint64)p.space;
+    o[lit("register")] = (qint64)p.reg;
+    if(p.descriptor.resource != ResourceId())
+    {
+      o[lit("resource")] = resIdStr(p.descriptor.resource);
+      o[lit("resourceName")] = qs(ctx.GetResourceName(p.descriptor.resource));
+    }
+  }
+  return o;
+}
+
+static QJsonObject tool_get_root_signature(ICaptureContext &ctx, QObject *anchor, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  QJsonObject o;
+  bool isD3D12 = false;
+  GUIInvoke::blockcall(anchor, [&]() {
+    const D3D12Pipe::State *s = ctx.CurD3D12PipelineState();
+    if(!s)
+      return;
+
+    isD3D12 = true;
+    o[lit("eventId")] = (qint64)ctx.CurEvent();
+
+    const D3D12Pipe::RootSignature &rs = s->rootSignature;
+    if(rs.resourceId != ResourceId())
+    {
+      o[lit("rootSignature")] = resIdStr(rs.resourceId);
+      o[lit("rootSignatureName")] = qs(ctx.GetResourceName(rs.resourceId));
+    }
+
+    QJsonArray heaps;
+    for(ResourceId h : s->descriptorHeaps)
+    {
+      QJsonObject hh;
+      hh[lit("resource")] = resIdStr(h);
+      hh[lit("resourceName")] = qs(ctx.GetResourceName(h));
+      heaps.append(hh);
+    }
+    o[lit("descriptorHeaps")] = heaps;
+
+    QJsonArray params;
+    for(int i = 0; i < rs.parameters.count(); i++)
+      params.append(d3d12RootParamJson(ctx, rs.parameters[i], i));
+    o[lit("parameters")] = params;
+
+    QJsonArray statics;
+    for(const D3D12Pipe::StaticSampler &ss : rs.staticSamplers)
+    {
+      QJsonObject sj;
+      sj[lit("space")] = (qint64)ss.space;
+      sj[lit("register")] = (qint64)ss.reg;
+      sj[lit("visibility")] = ToQStr(ss.visibility);
+      sj[lit("addressU")] = ToQStr(ss.descriptor.addressU);
+      sj[lit("addressV")] = ToQStr(ss.descriptor.addressV);
+      sj[lit("addressW")] = ToQStr(ss.descriptor.addressW);
+      statics.append(sj);
+    }
+    o[lit("staticSamplers")] = statics;
+  });
+
+  if(!isD3D12)
+  {
+    isError = true;
+    return errorObj(lit("get_root_signature applies to D3D12 captures only - root signatures and "
+                        "descriptor heaps are a D3D12 concept."));
+  }
+  return o;
+}
+
 static QJsonObject tool_list_resources(ICaptureContext &ctx, QObject *anchor,
                                        const QJsonObject &args, bool &isError)
 {
@@ -1854,6 +2195,38 @@ QJsonArray MCPServer::toolDefinitions()
         props, QStringList() << lit("stage")));
   }
 
+  tools.append(toolDef(
+      lit("get_multisample_state"),
+      lit("Get the multisample / MSAA state at the current event (API-specific): sample count/mask, "
+          "alpha-to-coverage, and per-API fields such as sample shading (Vulkan/GL), forced sample "
+          "count (D3D) and sample coverage (GL)."),
+      QJsonObject()));
+
+  {
+    QJsonObject props = pagingProps(lit("resources"));
+    tools.append(toolDef(
+        lit("get_resource_states"),
+        lit("Get the explicit resource/barrier states at the current event: Vulkan image layouts or "
+            "D3D12 resource states, per resource (and per sub-resource range where they differ). "
+            "Only Vulkan and D3D12 track these; other APIs report supported=false."),
+        props));
+  }
+
+  tools.append(toolDef(
+      lit("get_push_constants"),
+      lit("Get push-constant metadata at the current event: on Vulkan the bound push-constant byte "
+          "size and the declared block layout (name/size/variable count per stage); on D3D12 the "
+          "root-constant parameters (space/register/size/visibility). Metadata only - no values. "
+          "D3D11/OpenGL report supported=false (they use uniforms)."),
+      QJsonObject()));
+
+  tools.append(toolDef(
+      lit("get_root_signature"),
+      lit("Get the D3D12 root signature and bound descriptor heaps at the current event: root "
+          "signature id, bound descriptor heaps, root parameters (root constants / root descriptors "
+          "/ descriptor tables with their ranges) and static samplers. D3D12 captures only."),
+      QJsonObject()));
+
   {
     QJsonObject props = pagingProps(lit("resources"));
     props[lit("type")] = prop(lit("string"), lit("Optional resource type filter (e.g. Texture, "
@@ -2017,6 +2390,14 @@ bool MCPServer::callTool(const QString &name, const QJsonObject &args, QJsonObje
     payload = tool_get_resource_bindings(m_Ctx, this, args, isError);
   else if(name == lit("get_constant_buffers"))
     payload = tool_get_constant_buffers(m_Ctx, this, args, isError);
+  else if(name == lit("get_multisample_state"))
+    payload = tool_get_multisample_state(m_Ctx, this, isError);
+  else if(name == lit("get_resource_states"))
+    payload = tool_get_resource_states(m_Ctx, this, args, isError);
+  else if(name == lit("get_push_constants"))
+    payload = tool_get_push_constants(m_Ctx, this, isError);
+  else if(name == lit("get_root_signature"))
+    payload = tool_get_root_signature(m_Ctx, this, isError);
   else if(name == lit("list_resources"))
     payload = tool_list_resources(m_Ctx, this, args, isError);
   else if(name == lit("list_textures"))

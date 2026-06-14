@@ -60,7 +60,7 @@ good at:
 | Agent transport | **Native MCP** (JSON-RPC over HTTP) | **CLI only** — agent shells out to `rdx.bat` / `bin/rdx`; no MCP transport |
 | What it drives | The **live, already-open** capture in the GUI | Its **own** headless replay session(s) it opens from `.rdc` files |
 | Dependencies | None beyond Qt | Bundles a full Python + `renderdoc.pyd` runtime |
-| Surface area | 28 tools (inspection + process attach/connect/capture) | ~196 `rd.*` tools (read, write, debug, perf, export, remote) |
+| Surface area | 32 tools (inspection + process attach/connect/capture) | ~196 `rd.*` tools (read, write, debug, perf, export, remote) |
 | Capture source | The open capture; or inject into a running **local** process to make new captures | `rd.capture.open_file` / `open_replay`, incl. remote/Android |
 | Mutation | Navigation (`set_event`); opt-in process injection + capture trigger | Shader edit/replace, resource rename, capture trigger, etc. |
 | Sessions | Single (the open one) | Multiple isolated daemon contexts, warm resume |
@@ -220,7 +220,7 @@ explicitly instead: set `VK_ADD_LAYER_PATH` to this build's dir (plus the `DISAB
 
 ## Reference for current capabilities
 
-The 21 inspection tools are **read-only** except `set_event`, which only changes the navigation
+The 25 inspection tools are **read-only** except `set_event`, which only changes the navigation
 position. The 7 [process attach & capture](#process-attach--capture) tools are the exception:
 they inject into / connect to and capture from a running process. Resource IDs are exchanged as their string
 form (e.g. `"ResourceId::1234"`) produced by the `list_*` tools and accepted back by
@@ -254,6 +254,10 @@ form (e.g. `"ResourceId::1234"`) produced by the `list_*` tools and accepted bac
 | `get_depth_stencil_state` | — | Depth test/write/function (+ optional depth bounds), and stencil enable with front/back face operations and masks. |
 | `get_resource_bindings` | `stage` *(required)*, `onlyUsed` | Read-only resources, read/write (UAV) resources and samplers bound at a stage: slot, declared name, descriptor type, bound resource id/format/range, sub-resource range, sampler state. Metadata only — not the resource contents. |
 | `get_constant_buffers` | `stage` *(required)*, `onlyUsed` | Constant blocks/buffers bound at a stage: declared name and size, variable count, and the bound buffer id/offset/range. Metadata only — not the values. |
+| `get_multisample_state` | — | API-specific MSAA state: sample count/mask, alpha-to-coverage, and per-API fields (sample shading on Vulkan/GL, forced sample count on D3D, sample coverage on GL). |
+| `get_resource_states` | `offset`, `limit` | Explicit resource/barrier states: Vulkan image layouts or D3D12 resource states, per resource (and per sub-resource range where they differ). Other APIs report `supported: false`. |
+| `get_push_constants` | — | Push-constant metadata: Vulkan push-constant byte size + declared block layout per stage; D3D12 root-constant parameters (space/register/size/visibility). Metadata only — no values. D3D11/GL report `supported: false`. |
+| `get_root_signature` | — | D3D12 root signature + bound descriptor heaps: root signature id, descriptor heaps, root parameters (root constants / root descriptors / descriptor tables with ranges) and static samplers. D3D12 captures only. |
 
 ### Resources
 
@@ -469,21 +473,26 @@ post-transform vertices.
 ### Deeper pipeline state
 
 `get_pipeline_state` remains a high-level summary, but the per-stage detail the user sees in the
-Pipeline State viewer is now exposed through focused tools: `get_vertex_input` (input layout,
-vertex/index buffers), `get_viewports_scissors`, `get_rasterizer_state`, `get_blend_state`,
-`get_depth_stencil_state`, `get_resource_bindings` (read-only / read-write / sampler bindings per
-stage) and `get_constant_buffers`. These return binding **metadata** only — ids, slots, formats,
-sizes and fixed-function state — consistent with the read-only inspection model.
+Pipeline State viewer is now exposed through focused tools. From the API-agnostic `PipeState`:
+`get_vertex_input` (input layout, vertex/index buffers), `get_viewports_scissors`,
+`get_rasterizer_state`, `get_blend_state`, `get_depth_stencil_state`, `get_resource_bindings`
+(read-only / read-write / sampler bindings per stage) and `get_constant_buffers`. Reaching into the
+API-specific pipeline state for what `PipeState` abstracts away: `get_multisample_state` (MSAA),
+`get_resource_states` (Vulkan image layouts / D3D12 resource-barrier states), `get_push_constants`
+(Vulkan push constants / D3D12 root constants) and `get_root_signature` (D3D12 root signature +
+descriptor heaps). All return binding **metadata** only — ids, slots, formats, sizes and
+fixed-function state — consistent with the read-only inspection model.
 
 What is still missing here:
 
-- Push constants, root signature / descriptor heaps, and resource (barrier) states; deeper
-  multisample state beyond the common rasterizer subset; and the API-specific fields the unified
-  `PipeState` abstracts away (for those, the specific D3D/Vulkan/GL pipeline state). *(cf. the ~30
-  `rd.pipeline.*` tools)*
-- The actual **contents** behind these bindings (constant-buffer values, buffer/texture data) —
-  that is the separate [Data readback](#data-readback-highest-value-currently-absent) item, not
-  part of this metadata surface.
+- Other API-specific corners the unified `PipeState` abstracts away that don't yet have a focused
+  tool (e.g. transform-feedback / stream-out bindings, tessellation domain detail, conditional/
+  predicated rendering, render-pass/subpass structure). For these the specific D3D/Vulkan/GL
+  pipeline state is the source. *(cf. the ~30 `rd.pipeline.*` tools)*
+- The actual **contents** behind these bindings (constant-buffer values, push-constant values,
+  buffer/texture data) — that is the separate
+  [Data readback](#data-readback-highest-value-currently-absent) item, not part of this metadata
+  surface.
 
 ### Richer event/action queries
 
