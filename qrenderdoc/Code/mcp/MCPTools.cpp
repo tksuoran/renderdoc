@@ -382,6 +382,508 @@ static QJsonObject tool_get_pipeline_state(ICaptureContext &ctx, QObject *anchor
   return o;
 }
 
+/////////////////////////////////////////////////////////////////////////////////////////////
+// deeper pipeline state tools
+//
+// These expose the per-stage detail of the Pipeline State viewer that get_pipeline_state only
+// summarises, mirroring its tabs (vertex input, viewports, rasterizer, blend, depth/stencil,
+// bindings, constant buffers). All reads go through the API-agnostic PipeState
+// (ctx.CurPipelineState()) on the UI thread. They return METADATA only - ids, slots, formats,
+// sizes and fixed-function state - never GPU data contents (texture pixels, buffer bytes, live
+// constant-buffer values), which are a separate "data readback" concern.
+
+// The unified PipeState exposes GetViewport(i)/GetScissor(i) but no count; the count is
+// API-specific, so read it from the active API's pipeline state (as each PipelineStateViewer
+// does). Only one CurXPipelineState() is non-NULL for a given capture.
+static int activeViewportCount(ICaptureContext &ctx)
+{
+  if(const D3D11Pipe::State *s = ctx.CurD3D11PipelineState())
+    return s->rasterizer.viewports.count();
+  if(const D3D12Pipe::State *s = ctx.CurD3D12PipelineState())
+    return s->rasterizer.viewports.count();
+  if(const GLPipe::State *s = ctx.CurGLPipelineState())
+    return s->rasterizer.viewports.count();
+  if(const VKPipe::State *s = ctx.CurVulkanPipelineState())
+    return s->viewportScissor.viewportScissors.count();
+  return 0;
+}
+
+static QJsonObject stencilFaceJson(const StencilFace &f)
+{
+  QJsonObject o;
+  o[lit("failOperation")] = ToQStr(f.failOperation);
+  o[lit("depthFailOperation")] = ToQStr(f.depthFailOperation);
+  o[lit("passOperation")] = ToQStr(f.passOperation);
+  o[lit("function")] = ToQStr(f.function);
+  o[lit("reference")] = (qint64)f.reference;
+  o[lit("compareMask")] = (qint64)f.compareMask;
+  o[lit("writeMask")] = (qint64)f.writeMask;
+  return o;
+}
+
+// Record a buffer byte size, mapping RenderDoc's "rest of the buffer" sentinels (0xFFFFFFFF on
+// D3D/GL, VK_WHOLE_SIZE / UINT64_MAX on Vulkan) to a clear wholeBuffer flag rather than a raw size
+// that would otherwise wrap to a negative number in JSON.
+static void setByteSize(QJsonObject &o, uint64_t byteSize)
+{
+  if(byteSize == 0xFFFFFFFFull || byteSize == 0xFFFFFFFFFFFFFFFFull)
+    o[lit("wholeBuffer")] = true;
+  else
+    o[lit("byteSize")] = (qint64)byteSize;
+}
+
+// Append the bound-resource metadata of a (non-sampler) Descriptor to a binding object. Reads
+// only ids/formats/sizes/sub-resource ranges - never the referenced GPU data.
+static void appendDescriptorContents(ICaptureContext &ctx, QJsonObject &b, const Descriptor &d)
+{
+  if(d.resource != ResourceId())
+  {
+    b[lit("resource")] = resIdStr(d.resource);
+    b[lit("resourceName")] = qs(ctx.GetResourceName(d.resource));
+  }
+  const QString fmt = qs(d.format.Name());
+  if(!fmt.isEmpty() && fmt != lit("Undefined"))
+    b[lit("format")] = fmt;
+  if(d.view != ResourceId())
+    b[lit("view")] = resIdStr(d.view);
+  if(d.byteSize != 0)
+  {
+    b[lit("byteOffset")] = (qint64)d.byteOffset;
+    setByteSize(b, d.byteSize);
+  }
+  if(d.firstMip != 0 || d.numMips != 1)
+  {
+    b[lit("firstMip")] = (qint64)d.firstMip;
+    b[lit("numMips")] = (qint64)d.numMips;
+  }
+  if(d.firstSlice != 0 || d.numSlices != 1)
+  {
+    b[lit("firstSlice")] = (qint64)d.firstSlice;
+    b[lit("numSlices")] = (qint64)d.numSlices;
+  }
+}
+
+// Serialise read-only / read-write resource bindings. 'refl' is the matching reflection list
+// (readOnlyResources or readWriteResources) used to recover the declared binding name from the
+// access index.
+static QJsonArray resourceBindingsArray(ICaptureContext &ctx, const rdcarray<UsedDescriptor> &binds,
+                                        const rdcarray<ShaderResource> &refl)
+{
+  QJsonArray arr;
+  for(const UsedDescriptor &ud : binds)
+  {
+    const DescriptorAccess &a = ud.access;
+    QJsonObject b;
+    if(a.index != DescriptorAccess::NoShaderBinding)
+    {
+      b[lit("index")] = (qint64)a.index;
+      if(a.index < refl.count())
+        b[lit("name")] = qs(refl[a.index].name);
+    }
+    if(a.arrayElement != 0)
+      b[lit("arrayElement")] = (qint64)a.arrayElement;
+    b[lit("descriptorType")] = ToQStr(a.type);
+    if(a.staticallyUnused)
+      b[lit("staticallyUnused")] = true;
+    appendDescriptorContents(ctx, b, ud.descriptor);
+    arr.append(b);
+  }
+  return arr;
+}
+
+// Serialise sampler bindings (metadata: the sampler object id plus address/filter state).
+static QJsonArray samplerBindingsArray(ICaptureContext &ctx, const rdcarray<UsedDescriptor> &binds,
+                                       const rdcarray<ShaderSampler> &refl)
+{
+  QJsonArray arr;
+  for(const UsedDescriptor &ud : binds)
+  {
+    const DescriptorAccess &a = ud.access;
+    const SamplerDescriptor &s = ud.sampler;
+    QJsonObject b;
+    if(a.index != DescriptorAccess::NoShaderBinding)
+    {
+      b[lit("index")] = (qint64)a.index;
+      if(a.index < refl.count())
+        b[lit("name")] = qs(refl[a.index].name);
+    }
+    if(a.arrayElement != 0)
+      b[lit("arrayElement")] = (qint64)a.arrayElement;
+    if(s.object != ResourceId())
+    {
+      b[lit("sampler")] = resIdStr(s.object);
+      b[lit("samplerName")] = qs(ctx.GetResourceName(s.object));
+    }
+    b[lit("addressU")] = ToQStr(s.addressU);
+    b[lit("addressV")] = ToQStr(s.addressV);
+    b[lit("addressW")] = ToQStr(s.addressW);
+    b[lit("compareFunction")] = ToQStr(s.compareFunction);
+    if(s.maxAnisotropy > 1.0f)
+      b[lit("maxAnisotropy")] = s.maxAnisotropy;
+    b[lit("minLOD")] = s.minLOD;
+    b[lit("maxLOD")] = s.maxLOD;
+    if(s.mipBias != 0.0f)
+      b[lit("mipBias")] = s.mipBias;
+    arr.append(b);
+  }
+  return arr;
+}
+
+static QJsonObject tool_get_vertex_input(ICaptureContext &ctx, QObject *anchor, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  QJsonObject o;
+  GUIInvoke::blockcall(anchor, [&]() {
+    const PipeState &pipe = ctx.CurPipelineState();
+
+    o[lit("eventId")] = (qint64)ctx.CurEvent();
+    o[lit("topology")] = ToQStr(pipe.GetPrimitiveTopology());
+    o[lit("rasterizedStream")] = pipe.GetRasterizedStream();
+    if(pipe.IsRestartEnabled())
+    {
+      o[lit("primitiveRestart")] = true;
+      o[lit("restartIndex")] = (qint64)pipe.GetRestartIndex();
+    }
+
+    QJsonArray attrs;
+    for(const VertexInputAttribute &a : pipe.GetVertexInputs())
+    {
+      QJsonObject at;
+      at[lit("name")] = qs(a.name);
+      at[lit("vertexBuffer")] = a.vertexBuffer;
+      at[lit("byteOffset")] = (qint64)a.byteOffset;
+      at[lit("format")] = qs(a.format.Name());
+      at[lit("used")] = a.used;
+      if(a.perInstance)
+      {
+        at[lit("perInstance")] = true;
+        at[lit("instanceRate")] = a.instanceRate;
+      }
+      if(a.genericEnabled)
+        at[lit("genericEnabled")] = true;
+      attrs.append(at);
+    }
+    o[lit("attributes")] = attrs;
+
+    QJsonArray vbs;
+    const rdcarray<BoundVBuffer> vbuffers = pipe.GetVBuffers();
+    for(int i = 0; i < vbuffers.count(); i++)
+    {
+      const BoundVBuffer &vb = vbuffers[i];
+      if(vb.resourceId == ResourceId())
+        continue;
+      QJsonObject v;
+      v[lit("slot")] = i;
+      v[lit("resource")] = resIdStr(vb.resourceId);
+      v[lit("resourceName")] = qs(ctx.GetResourceName(vb.resourceId));
+      v[lit("byteOffset")] = (qint64)vb.byteOffset;
+      v[lit("byteStride")] = (qint64)vb.byteStride;
+      setByteSize(v, vb.byteSize);
+      vbs.append(v);
+    }
+    o[lit("vertexBuffers")] = vbs;
+
+    const BoundVBuffer ib = pipe.GetIBuffer();
+    if(ib.resourceId != ResourceId())
+    {
+      QJsonObject ibo;
+      ibo[lit("resource")] = resIdStr(ib.resourceId);
+      ibo[lit("resourceName")] = qs(ctx.GetResourceName(ib.resourceId));
+      ibo[lit("byteOffset")] = (qint64)ib.byteOffset;
+      ibo[lit("byteStride")] = (qint64)ib.byteStride;
+      setByteSize(ibo, ib.byteSize);
+      o[lit("indexBuffer")] = ibo;
+    }
+  });
+  return o;
+}
+
+static QJsonObject tool_get_viewports_scissors(ICaptureContext &ctx, QObject *anchor, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  QJsonObject o;
+  GUIInvoke::blockcall(anchor, [&]() {
+    const PipeState &pipe = ctx.CurPipelineState();
+    o[lit("eventId")] = (qint64)ctx.CurEvent();
+
+    const int count = activeViewportCount(ctx);
+
+    QJsonArray vps;
+    QJsonArray scs;
+    for(int i = 0; i < count; i++)
+    {
+      const Viewport vp = pipe.GetViewport((uint32_t)i);
+      QJsonObject v;
+      v[lit("index")] = i;
+      v[lit("x")] = vp.x;
+      v[lit("y")] = vp.y;
+      v[lit("width")] = vp.width;
+      v[lit("height")] = vp.height;
+      v[lit("minDepth")] = vp.minDepth;
+      v[lit("maxDepth")] = vp.maxDepth;
+      v[lit("enabled")] = vp.enabled;
+      vps.append(v);
+
+      const Scissor sc = pipe.GetScissor((uint32_t)i);
+      QJsonObject s;
+      s[lit("index")] = i;
+      s[lit("x")] = sc.x;
+      s[lit("y")] = sc.y;
+      s[lit("width")] = sc.width;
+      s[lit("height")] = sc.height;
+      s[lit("enabled")] = sc.enabled;
+      scs.append(s);
+    }
+    o[lit("count")] = count;
+    o[lit("viewports")] = vps;
+    o[lit("scissors")] = scs;
+  });
+  return o;
+}
+
+static QJsonObject tool_get_rasterizer_state(ICaptureContext &ctx, QObject *anchor, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  QJsonObject o;
+  GUIInvoke::blockcall(anchor, [&]() {
+    const PipeState &pipe = ctx.CurPipelineState();
+    const RasterState rs = pipe.GetRasterState();
+    o[lit("eventId")] = (qint64)ctx.CurEvent();
+    o[lit("fillMode")] = ToQStr(rs.fillMode);
+    o[lit("cullMode")] = ToQStr(rs.cullMode);
+    o[lit("frontCCW")] = rs.frontCCW;
+  });
+  return o;
+}
+
+static QJsonObject tool_get_blend_state(ICaptureContext &ctx, QObject *anchor, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  QJsonObject o;
+  GUIInvoke::blockcall(anchor, [&]() {
+    const PipeState &pipe = ctx.CurPipelineState();
+    o[lit("eventId")] = (qint64)ctx.CurEvent();
+    o[lit("independentBlend")] = pipe.IsIndependentBlendingEnabled();
+
+    const rdcfixedarray<float, 4> bf = pipe.GetBlendFactor();
+    QJsonArray factor;
+    for(int i = 0; i < 4; i++)
+      factor.append(bf[i]);
+    o[lit("blendFactor")] = factor;
+
+    QJsonArray blends;
+    int idx = 0;
+    for(const ColorBlend &cb : pipe.GetColorBlends())
+    {
+      QJsonObject b;
+      b[lit("index")] = idx++;
+      b[lit("enabled")] = cb.enabled;
+      b[lit("writeMask")] = (qint64)cb.writeMask;
+      if(cb.logicOperationEnabled)
+        b[lit("logicOperation")] = ToQStr(cb.logicOperation);
+
+      QJsonObject color;
+      color[lit("source")] = ToQStr(cb.colorBlend.source);
+      color[lit("destination")] = ToQStr(cb.colorBlend.destination);
+      color[lit("operation")] = ToQStr(cb.colorBlend.operation);
+      b[lit("colorBlend")] = color;
+
+      QJsonObject alpha;
+      alpha[lit("source")] = ToQStr(cb.alphaBlend.source);
+      alpha[lit("destination")] = ToQStr(cb.alphaBlend.destination);
+      alpha[lit("operation")] = ToQStr(cb.alphaBlend.operation);
+      b[lit("alphaBlend")] = alpha;
+
+      blends.append(b);
+    }
+    o[lit("targetBlends")] = blends;
+  });
+  return o;
+}
+
+static QJsonObject tool_get_depth_stencil_state(ICaptureContext &ctx, QObject *anchor, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  QJsonObject o;
+  GUIInvoke::blockcall(anchor, [&]() {
+    const PipeState &pipe = ctx.CurPipelineState();
+    o[lit("eventId")] = (qint64)ctx.CurEvent();
+
+    const DepthTestState d = pipe.GetDepthTestState();
+    QJsonObject depth;
+    depth[lit("depthEnable")] = d.depthEnable;
+    depth[lit("depthWrites")] = d.depthWrites;
+    depth[lit("depthFunction")] = ToQStr(d.depthFunction);
+    if(d.depthBounds)
+    {
+      depth[lit("depthBounds")] = true;
+      depth[lit("minDepthBounds")] = d.minDepthBounds;
+      depth[lit("maxDepthBounds")] = d.maxDepthBounds;
+    }
+    o[lit("depth")] = depth;
+
+    o[lit("stencilEnable")] = pipe.IsStencilTestEnabled();
+    const rdcpair<StencilFace, StencilFace> faces = pipe.GetStencilFaces();
+    o[lit("stencilFront")] = stencilFaceJson(faces.first);
+    o[lit("stencilBack")] = stencilFaceJson(faces.second);
+  });
+  return o;
+}
+
+static QJsonObject tool_get_resource_bindings(ICaptureContext &ctx, QObject *anchor,
+                                              const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  ShaderStage stage = ShaderStage::Vertex;
+  if(!parseStage(args.value(lit("stage")).toString(), stage))
+  {
+    isError = true;
+    return errorObj(
+        lit("Missing or invalid 'stage' (vertex|hull|domain|geometry|pixel|compute)."));
+  }
+
+  const bool onlyUsed = args.value(lit("onlyUsed")).toBool(false);
+
+  QJsonObject o;
+  bool found = false;
+  GUIInvoke::blockcall(anchor, [&]() {
+    const PipeState &pipe = ctx.CurPipelineState();
+    const ShaderReflection *refl = pipe.GetShaderReflection(stage);
+    if(!refl)
+      return;
+
+    found = true;
+    o[lit("eventId")] = (qint64)ctx.CurEvent();
+    o[lit("stage")] = ToQStr(stage);
+    o[lit("onlyUsed")] = onlyUsed;
+    o[lit("readOnlyResources")] =
+        resourceBindingsArray(ctx, pipe.GetReadOnlyResources(stage, onlyUsed), refl->readOnlyResources);
+    o[lit("readWriteResources")] = resourceBindingsArray(
+        ctx, pipe.GetReadWriteResources(stage, onlyUsed), refl->readWriteResources);
+    o[lit("samplers")] = samplerBindingsArray(ctx, pipe.GetSamplers(stage, onlyUsed), refl->samplers);
+  });
+
+  if(!found)
+  {
+    isError = true;
+    return errorObj(lit("No shader bound at the requested stage for the current event."));
+  }
+  return o;
+}
+
+static QJsonObject tool_get_constant_buffers(ICaptureContext &ctx, QObject *anchor,
+                                             const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  ShaderStage stage = ShaderStage::Vertex;
+  if(!parseStage(args.value(lit("stage")).toString(), stage))
+  {
+    isError = true;
+    return errorObj(
+        lit("Missing or invalid 'stage' (vertex|hull|domain|geometry|pixel|compute)."));
+  }
+
+  const bool onlyUsed = args.value(lit("onlyUsed")).toBool(false);
+
+  QJsonObject o;
+  bool found = false;
+  GUIInvoke::blockcall(anchor, [&]() {
+    const PipeState &pipe = ctx.CurPipelineState();
+    const ShaderReflection *refl = pipe.GetShaderReflection(stage);
+    if(!refl)
+      return;
+
+    found = true;
+    o[lit("eventId")] = (qint64)ctx.CurEvent();
+    o[lit("stage")] = ToQStr(stage);
+    o[lit("onlyUsed")] = onlyUsed;
+
+    QJsonArray arr;
+    for(const UsedDescriptor &ud : pipe.GetConstantBlocks(stage, onlyUsed))
+    {
+      const DescriptorAccess &a = ud.access;
+      QJsonObject b;
+      if(a.index != DescriptorAccess::NoShaderBinding)
+      {
+        b[lit("index")] = (qint64)a.index;
+        if(a.index < refl->constantBlocks.count())
+        {
+          const ConstantBlock &cb = refl->constantBlocks[a.index];
+          b[lit("name")] = qs(cb.name);
+          b[lit("declaredByteSize")] = (qint64)cb.byteSize;
+          b[lit("variableCount")] = cb.variables.count();
+          b[lit("bufferBacked")] = cb.bufferBacked;
+        }
+      }
+      if(a.arrayElement != 0)
+        b[lit("arrayElement")] = (qint64)a.arrayElement;
+      if(a.staticallyUnused)
+        b[lit("staticallyUnused")] = true;
+
+      // the bound buffer behind this constant block - metadata only, contents are not read back
+      const Descriptor &d = ud.descriptor;
+      if(d.resource != ResourceId())
+      {
+        b[lit("resource")] = resIdStr(d.resource);
+        b[lit("resourceName")] = qs(ctx.GetResourceName(d.resource));
+        b[lit("byteOffset")] = (qint64)d.byteOffset;
+        setByteSize(b, d.byteSize);
+      }
+      arr.append(b);
+    }
+    o[lit("constantBuffers")] = arr;
+  });
+
+  if(!found)
+  {
+    isError = true;
+    return errorObj(lit("No shader bound at the requested stage for the current event."));
+  }
+  return o;
+}
+
 static QJsonObject tool_list_resources(ICaptureContext &ctx, QObject *anchor,
                                        const QJsonObject &args, bool &isError)
 {
@@ -1285,8 +1787,72 @@ QJsonArray MCPServer::toolDefinitions()
 
   tools.append(toolDef(lit("get_pipeline_state"),
                        lit("Get a summary of the bound pipeline state at the current event: bound "
-                           "shaders per stage, primitive topology, render targets and depth target."),
+                           "shaders per stage, primitive topology, render targets and depth target. "
+                           "For per-stage detail use the focused get_vertex_input / "
+                           "get_viewports_scissors / get_rasterizer_state / get_blend_state / "
+                           "get_depth_stencil_state / get_resource_bindings / get_constant_buffers "
+                           "tools."),
                        QJsonObject()));
+
+  tools.append(toolDef(
+      lit("get_vertex_input"),
+      lit("Get the vertex-input stage state at the current event: primitive topology, rasterized "
+          "stream, primitive-restart, vertex input attributes (name, slot, offset, format), bound "
+          "vertex buffers and the index buffer (ids/offsets/strides/sizes - no contents)."),
+      QJsonObject()));
+
+  tools.append(toolDef(
+      lit("get_viewports_scissors"),
+      lit("Get the bound viewports and scissor rectangles at the current event (x/y/width/height, "
+          "depth range, enabled flag)."),
+      QJsonObject()));
+
+  tools.append(toolDef(lit("get_rasterizer_state"),
+                       lit("Get the common rasterizer state at the current event: fill mode, cull "
+                           "mode and front-face winding."),
+                       QJsonObject()));
+
+  tools.append(toolDef(
+      lit("get_blend_state"),
+      lit("Get the output-merger blend state at the current event: the blend factor, whether "
+          "independent blending is enabled, and per-target color/alpha blend equations, write mask "
+          "and logic op."),
+      QJsonObject()));
+
+  tools.append(toolDef(
+      lit("get_depth_stencil_state"),
+      lit("Get the depth-stencil state at the current event: depth test/write/function and optional "
+          "depth bounds, plus stencil enable and the front/back stencil face operations and masks."),
+      QJsonObject()));
+
+  {
+    QJsonObject props;
+    props[lit("stage")] = prop(lit("string"), lit("Shader stage: vertex, hull, domain, geometry, "
+                                                  "pixel, or compute."));
+    props[lit("onlyUsed")] = prop(lit("boolean"), lit("If true, omit descriptors declared but not "
+                                                      "accessed by the shader (default false)."));
+    tools.append(toolDef(
+        lit("get_resource_bindings"),
+        lit("Get the resource bindings for a shader stage at the current event: read-only "
+            "resources, read/write (UAV) resources and samplers. Returns binding metadata only "
+            "(slot, declared name, descriptor type, bound resource id/format/range, sub-resource "
+            "range, sampler state) - not the resource contents."),
+        props, QStringList() << lit("stage")));
+  }
+
+  {
+    QJsonObject props;
+    props[lit("stage")] = prop(lit("string"), lit("Shader stage: vertex, hull, domain, geometry, "
+                                                  "pixel, or compute."));
+    props[lit("onlyUsed")] = prop(lit("boolean"), lit("If true, omit constant blocks declared but "
+                                                      "not accessed by the shader (default false)."));
+    tools.append(toolDef(
+        lit("get_constant_buffers"),
+        lit("Get the constant blocks / constant buffers bound to a shader stage at the current "
+            "event: declared name and size, variable count, and the bound buffer id/offset/range. "
+            "Metadata only - it does not read back the constant buffer values."),
+        props, QStringList() << lit("stage")));
+  }
 
   {
     QJsonObject props = pagingProps(lit("resources"));
@@ -1437,6 +2003,20 @@ bool MCPServer::callTool(const QString &name, const QJsonObject &args, QJsonObje
     payload = tool_set_event(m_Ctx, this, args, isError);
   else if(name == lit("get_pipeline_state"))
     payload = tool_get_pipeline_state(m_Ctx, this, isError);
+  else if(name == lit("get_vertex_input"))
+    payload = tool_get_vertex_input(m_Ctx, this, isError);
+  else if(name == lit("get_viewports_scissors"))
+    payload = tool_get_viewports_scissors(m_Ctx, this, isError);
+  else if(name == lit("get_rasterizer_state"))
+    payload = tool_get_rasterizer_state(m_Ctx, this, isError);
+  else if(name == lit("get_blend_state"))
+    payload = tool_get_blend_state(m_Ctx, this, isError);
+  else if(name == lit("get_depth_stencil_state"))
+    payload = tool_get_depth_stencil_state(m_Ctx, this, isError);
+  else if(name == lit("get_resource_bindings"))
+    payload = tool_get_resource_bindings(m_Ctx, this, args, isError);
+  else if(name == lit("get_constant_buffers"))
+    payload = tool_get_constant_buffers(m_Ctx, this, args, isError);
   else if(name == lit("list_resources"))
     payload = tool_list_resources(m_Ctx, this, args, isError);
   else if(name == lit("list_textures"))
