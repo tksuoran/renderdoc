@@ -60,7 +60,7 @@ good at:
 | Agent transport | **Native MCP** (JSON-RPC over HTTP) | **CLI only** — agent shells out to `rdx.bat` / `bin/rdx`; no MCP transport |
 | What it drives | The **live, already-open** capture in the GUI | Its **own** headless replay session(s) it opens from `.rdc` files |
 | Dependencies | None beyond Qt | Bundles a full Python + `renderdoc.pyd` runtime |
-| Surface area | 49 tools (inspection + data readback + shader debugging + process attach/connect/capture) | ~196 `rd.*` tools (read, write, debug, perf, export, remote) |
+| Surface area | 49 tools (inspection + data readback + shader debugging + process attach/connect/capture) | 196 `rd.*` tools (read, write, debug, perf, export, remote) |
 | Capture source | The open capture; or inject into a running **local** process to make new captures | `rd.capture.open_file` / `open_replay`, incl. remote/Android |
 | Mutation | Navigation (`set_event`); opt-in process injection + capture trigger | Shader edit/replace, resource rename, capture trigger, etc. |
 | Sessions | Single (the open one) | Multiple isolated daemon contexts, warm resume |
@@ -82,7 +82,7 @@ per-tool list (see the note at the end).
 |---|---|---|
 | Capture / frame info | `list_captures`, `get_capture_info`, `get_frame_info`, `get_api_properties` | `rd.capture.*` / `rd.session.*` — open a `.rdc` by path, open replay sessions, manage multiple isolated contexts, preview surface |
 | Event / action tree | `get_action_tree`, `set_event`, `get_event_details`, `search_actions`, `get_resource_usage`, `diff_pipeline_state` | `rd.event.*` — comparable tree/search/usage/detail queries over its own session |
-| Pipeline state | 12 focused readers: `get_pipeline_state`, `get_vertex_input`, `get_viewports_scissors`, `get_rasterizer_state`, `get_blend_state`, `get_depth_stencil_state`, `get_resource_bindings`, `get_constant_buffers`, `get_multisample_state`, `get_resource_states`, `get_push_constants`, `get_root_signature` | `rd.pipeline.*` (~30) — fuller per-API coverage, including corners this fork omits (stream-out / transform-feedback, tessellation domain, predicated rendering, render-pass / subpass structure) |
+| Pipeline state | 12 focused readers: `get_pipeline_state`, `get_vertex_input`, `get_viewports_scissors`, `get_rasterizer_state`, `get_blend_state`, `get_depth_stencil_state`, `get_resource_bindings`, `get_constant_buffers`, `get_multisample_state`, `get_resource_states`, `get_push_constants`, `get_root_signature` | `rd.pipeline.*` (25) — fuller per-API coverage, including corners this fork omits (stream-out / transform-feedback, tessellation domain, predicated rendering, render-pass / subpass structure) |
 | Resources | `list_resources`, `list_textures`, `list_buffers`, `get_resource` | `rd.resource.*` — comparable enumeration, plus resource **rename** (write) |
 | Shaders (reflection / source) | `get_shader`, `get_shader_source`, `disassemble_shader` | `rd.shader.*` — also raw-binary extract and **edit-and-replace** (write) |
 | Shader debugging | `debug_vertex`, `debug_pixel`, `debug_thread` — run a trace to completion | `rd.debug.*` — interactive stepping, breakpoints, watches, expression evaluation |
@@ -112,7 +112,7 @@ per-tool list (see the note at the end).
 
 **Where `rdx-tools` is stronger**
 
-- **Raw breadth.** ~196 tools vs 49 — fuller pipeline corners, the complete mesh in/out, texture
+- **Raw breadth.** 196 tools vs 49 — fuller pipeline corners, the complete mesh in/out, texture
   save / thumbnail / overlays, struct-layout buffer decode + pattern search, GPU performance
   counters, export/report tooling, and `macro` / `diag` analyses, most of which this fork still
   lacks.
@@ -124,10 +124,12 @@ per-tool list (see the note at the end).
   daemon contexts with warm resume, and supports remote / Android — squarely scripted-automation
   territory. This fork is tied to the single capture open in one running GUI.
 
-> The `rdx-tools` column is summarised at the `rd.*` namespace level from its public README (which
-> states ~196 tools, a CLI + MCP front end, and isolated daemon contexts) together with the
-> RenderDoc Python API it wraps. It does not publish a per-tool enumeration, so per-namespace counts
-> beyond the stated total (and the ~30 `rd.pipeline.*` noted elsewhere) are approximate.
+> The `rdx-tools` figures here are verified against its bundled tool catalog
+> (`spec/tool_catalog.json`, **196** tools). By `rd.*` namespace: `pipeline` 25, `shader` 16,
+> `event` 14, `core` 14, `resource` 13, `remote` 12, `export` 12, `texture` 11, `session` 11,
+> `diag` 11, `debug` 11, `macro` 10, `capture` 7, `util` 6, `perf` 6, `mesh` 6, `vfs` 4, `replay` 4,
+> `buffer` 3. It is **CLI-only** — agents shell out to `rdx.bat` / `bin/rdx`; there is no MCP
+> transport — and it manages its own daemon-backed replay sessions and isolated contexts.
 
 ---
 
@@ -591,7 +593,7 @@ What is still missing here:
 - Other API-specific corners the unified `PipeState` abstracts away that don't yet have a focused
   tool (e.g. transform-feedback / stream-out bindings, tessellation domain detail, conditional/
   predicated rendering, render-pass/subpass structure). For these the specific D3D/Vulkan/GL
-  pipeline state is the source. *(cf. the ~30 `rd.pipeline.*` tools)*
+  pipeline state is the source. *(cf. the 25 `rd.pipeline.*` tools)*
 - The actual **contents** behind these bindings (constant-buffer values, push-constant values,
   buffer/texture data) — that is the separate [Data readback](#data-readback) item, not part of
   this metadata surface.
