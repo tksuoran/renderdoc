@@ -71,6 +71,64 @@ In short: **this server gives an agent a window into the session a human is acti
 [Currently missing](#currently-missing-features--future-improvements)) is mapped largely
 against what `rdx-tools` demonstrates is possible through the same underlying RenderDoc API.
 
+#### Surface area, area by area
+
+The summary above is the high-level shape; the breakdown below is concrete. This fork's column is
+its exact current tool set (49 tools); the `rdx-tools` column is characterised at the `rd.*`
+*namespace* level, because it wraps the RenderDoc Python API broadly rather than publishing a
+per-tool list (see the note at the end).
+
+| Capability area | This fork (embedded MCP) | RDC-Agent-Tools (`rdx-tools`) |
+|---|---|---|
+| Capture / frame info | `list_captures`, `get_capture_info`, `get_frame_info`, `get_api_properties` | `rd.capture.*` / `rd.session.*` — open a `.rdc` by path, open replay sessions, manage multiple isolated contexts, preview surface |
+| Event / action tree | `get_action_tree`, `set_event`, `get_event_details`, `search_actions`, `get_resource_usage`, `diff_pipeline_state` | `rd.event.*` — comparable tree/search/usage/detail queries over its own session |
+| Pipeline state | 12 focused readers: `get_pipeline_state`, `get_vertex_input`, `get_viewports_scissors`, `get_rasterizer_state`, `get_blend_state`, `get_depth_stencil_state`, `get_resource_bindings`, `get_constant_buffers`, `get_multisample_state`, `get_resource_states`, `get_push_constants`, `get_root_signature` | `rd.pipeline.*` (~30) — fuller per-API coverage, including corners this fork omits (stream-out / transform-feedback, tessellation domain, predicated rendering, render-pass / subpass structure) |
+| Resources | `list_resources`, `list_textures`, `list_buffers`, `get_resource` | `rd.resource.*` — comparable enumeration, plus resource **rename** (write) |
+| Shaders (reflection / source) | `get_shader`, `get_shader_source`, `disassemble_shader` | `rd.shader.*` — also raw-binary extract and **edit-and-replace** (write) |
+| Shader debugging | `debug_vertex`, `debug_pixel`, `debug_thread` — run a trace to completion | `rd.debug.*` — interactive stepping, breakpoints, watches, expression evaluation |
+| Data readback | `get_buffer_data`, `decode_buffer`, `pick_pixel`, `read_texture_region`, `get_texture_minmax`, `get_texture_histogram`, `get_pixel_history`, `get_constant_buffer_contents`, `get_postvs_data` | `rd.texture.*` / `rd.buffer.*` / `rd.mesh.*` — adds whole-subresource texture save / thumbnail / debug overlays, struct-layout buffer decode + byte-pattern search, and the full per-vertex mesh in/out (all varyings, not just position) |
+| Performance | — *(none yet)* | `rd.perf.*` — GPU performance counters, per-event timing, pipeline statistics |
+| Export / artifacts | — *(none yet)* | `rd.export.*` / `rd.util.*` — save textures / buffers / meshes to files, JSON / report export |
+| Diagnostics / macros | `get_debug_messages` (raw validation log) | `rd.diag.check_*` / `rd.macro.*` — opinionated multi-step analyses ("summarize frame", "why is this pixel this colour") |
+| Capture creation | `list_processes`, `attach_to_process`, `list_targets`, `connect_to_target`, `get_attach_status`, `trigger_capture`, `detach_process` — local inject **or** connect | `rd.capture.*` / `rd.remote.*` — launch-and-capture (`ExecuteAndInject`) plus remote-server / Android capture management |
+
+**Where this fork is stronger**
+
+- **It lives in the human's session.** It reads the capture already open in the GUI, and `set_event`
+  moves the *live* UI, so a person and an agent inspect the same event together. `rdx-tools` drives
+  its own headless replay opened from a file — powerful, but disjoint from whatever a human is
+  looking at.
+- **Native MCP, zero setup.** Any MCP client connects to a port and speaks JSON-RPC directly; there
+  is no shelling out to a CLI and no bundled Python / `renderdoc.pyd` runtime to install or
+  version-match.
+- **Safe and bounded by default.** Read-only apart from `set_event`; binds to localhost only with
+  optional bearer-token auth; every list/readback is paginated and size-capped; the one
+  outward-facing capability (process injection) is gated behind RenderDoc's existing
+  "Allow process injection" setting.
+- **Connect, don't inject.** `list_targets` + `connect_to_target` attaches to an app that already
+  loaded RenderDoc (e.g. a Vulkan-layer app) without adding a conflicting second copy — the correct
+  path for an already-enabled app, and something a separate headless runtime can't do for the live
+  process.
+
+**Where `rdx-tools` is stronger**
+
+- **Raw breadth.** ~196 tools vs 49 — fuller pipeline corners, the complete mesh in/out, texture
+  save / thumbnail / overlays, struct-layout buffer decode + pattern search, GPU performance
+  counters, export/report tooling, and `macro` / `diag` analyses, most of which this fork still
+  lacks.
+- **Mutation.** Shader **edit-and-replace** and resource rename; this fork is read-only apart from
+  navigation, by design.
+- **Interactive shader debugging.** Step / breakpoint / watch / expression evaluation, versus this
+  fork's run-to-completion trace.
+- **Multi-capture and headless.** Opens an arbitrary `.rdc` by path, manages multiple isolated
+  daemon contexts with warm resume, and supports remote / Android — squarely scripted-automation
+  territory. This fork is tied to the single capture open in one running GUI.
+
+> The `rdx-tools` column is summarised at the `rd.*` namespace level from its public README (which
+> states ~196 tools, a CLI + MCP front end, and isolated daemon contexts) together with the
+> RenderDoc Python API it wraps. It does not publish a per-tool enumeration, so per-namespace counts
+> beyond the stated total (and the ~30 `rd.pipeline.*` noted elsewhere) are approximate.
+
 ---
 
 ## Usage
