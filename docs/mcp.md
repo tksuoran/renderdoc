@@ -233,6 +233,137 @@ silently accepts `notifications/*`.
 
 ---
 
+## Implementation
+
+This section records the design choices behind the server — the things worth knowing before
+changing it. The code is three translation units in `qrenderdoc/Code/mcp/`:
+
+- `MCPServer.{h,cpp}` — HTTP/JSON-RPC transport, the accept loop, auth, and the JSON-RPC method
+  dispatch (`initialize` / `tools/list` / `tools/call` / `ping`).
+- `MCPTools.cpp` — the tool catalog (`tools/list` schemas) and every tool handler.
+- `MCPTargetControl.{h,cpp}` — the headless target-control connection behind the process attach /
+  capture tools.
+
+### No third-party dependencies
+
+The transport is built entirely on Qt: `QTcpServer` for the socket and `QJsonDocument` /
+`QJsonObject` for the JSON-RPC envelopes. Nothing pulls in an HTTP framework, a JSON library, or
+an MCP SDK. Qt Network is already linked by `qrenderdoc`, so the whole server adds no new build
+inputs. This is a deliberate choice: it keeps the feature cheap to build and ship, and it is why
+the protocol layer (HTTP framing, JSON-RPC, the MCP handshake) is hand-rolled rather than taken
+from a library.
+
+### Transport
+
+MCP **Streamable-HTTP**, `POST`-only. The server reads the header block (capped at 64 KiB), then
+the body by `Content-Length` (capped at 8 MiB), dispatches one JSON-RPC message, and writes the
+response with `Connection: close`. A `GET` returns `405` — the server never pushes
+server-initiated SSE messages, so compliant clients fall back to plain request/response. Notifications
+(`notifications/*`, and any message with no `id`) get a `202` with no body.
+
+### Threading model
+
+This is the most important part to understand, because all capture state lives on threads the
+network code must not touch directly.
+
+- **The `MCPServer` `QObject` stays on the UI thread.** It is created in `main()` and never
+  moved, so it can be used as the *anchor* for marshalling work onto the UI thread.
+- **A dedicated `QThread` (`MCPServerThread`) runs the `QTcpServer` accept loop**, so listening
+  never blocks the UI while a capture loads.
+- **Each accepted connection is handled on its own detached `std::thread`.** This is required:
+  MCP HTTP clients keep *several* connections open at once (a request channel plus a long-lived
+  stream), and a single-threaded accept loop would let one connection starve the others and stall
+  the `initialize` handshake.
+- **Tool execution is serialised behind `m_ToolMutex`.** RenderDoc has a single shared replay
+  controller; serialising means a `set_event` in one request cannot race a state read in another.
+- **Handlers marshal to two places.** Reads of `ICaptureContext` cached data run on the UI thread
+  via `GUIInvoke::blockcall(anchor, …)`; replay-controller queries (currently shader disassembly)
+  run on the replay thread via `ICaptureContext::Replay().BlockInvoke(…)`. This mirrors how the
+  rest of `qrenderdoc` accesses that state, so the server is subject to the same invariants and no
+  more.
+
+### Operating on the live session
+
+The inspection tools read **the capture the user already has open** — there is no second replay
+instance. `set_event` calls `ICaptureContext::SetEventID` with the focus flag, which moves the
+*live* UI (Event Browser and all viewers), so the user and the agent stay on the same event. That
+is the whole point of embedding in the GUI rather than shipping a separate process: the agent sees
+exactly what the human sees. Every state tool first passes a `captureReady` gate (no capture
+loaded / still loading / fatal replay error → a structured error payload with `isError`).
+
+### Output shape and safety rails
+
+Each tool returns a JSON object, serialised compactly and embedded as a single MCP **text**
+content block. (Adopting MCP *structured* content is a noted future improvement — see below.)
+Payloads are bounded on purpose: list/tree tools paginate (`offset` / `limit`, default 200, max
+2000, reporting `total` / `returned`), and `disassemble_shader` is capped at 200 000 characters
+with a `truncated` flag. Resource IDs are exchanged as the `ToQStr` string form (e.g.
+`"ResourceId::1234"`) and round-tripped back through `get_resource`.
+
+### Process attach (capture side)
+
+`MCPTargetControl` owns a single `ITargetControl` on a dedicated **pump thread**. `ITargetControl`
+is not thread-safe and must be pumped continually (`ReceiveMessage`) to stay alive, so every call
+to it is confined to that one thread — this is a headless version of what
+`LiveCapture::connectionThreadEntry` does for the Live Capture window. Tool threads communicate
+with the pump thread only through guarded state:
+
+- A `QSemaphore` (`m_ConnectAttempted`) makes `connect()` synchronous: it starts the pump thread
+  and blocks until the initial connect attempt resolves, so the tool can report success/failure.
+- Command flags (trigger a capture, disconnect), connection status, and the received-capture list
+  are all guarded by `m_Lock`.
+- A `QWaitCondition` (`m_NewCaptureCond`) lets `trigger_capture` block for the resulting
+  `NewCapture` message up to a timeout, then return the capture file path(s).
+
+The injection itself (`RENDERDOC_InjectIntoProcess`) runs on the MCP worker thread, never the UI
+thread — the same reason `MainWindow` runs it on a background `LambdaThread`. Lifecycle details: a
+pump thread that ends because the target process exited is *reaped* on the next attach (so a stale
+finished thread doesn't masquerade as "still attached"); and the server is stopped and `m_Target`
+deleted before the `CaptureContext` tears down, so an in-flight request can never touch destroyed
+state.
+
+`attach_to_process` is gated on the existing `AllowProcessInject` config setting — the same one
+that governs the Inject-into-Process dialog — so the MCP path never bypasses the user's choice.
+`list_processes` is ungated (harmless enumeration) and `detach_process` only closes our own
+connection.
+
+### Authentication and binding
+
+The listener binds to `127.0.0.1` only, so it is not reachable off-machine. Optional bearer-token
+auth reads a secret from `~/.claude/renderdoc_mcp_token`; presented tokens are compared in
+**constant time**. If the file is absent, auth is disabled (localhost-only is the floor).
+
+### Lifecycle and configuration
+
+The server is constructed in `main()` after `ctx.Begin()` and owned by a `std::unique_ptr` scoped
+to the run loop. `start()` binds and waits briefly so a failed bind is reported; `stop()` requests
+the accept loop to exit and joins the worker thread (with a hard-stop fallback so shutdown can
+never hang on the listener). Enablement is resolved from the `--mcp-server` / `--mcp-port`
+command-line options (the flags override config for that run) or the persisted `MCP_Server_Enabled`
+/ `MCP_Server_Port` config keys, surfaced in the Settings dialog under Core.
+
+### Building and build-file wiring
+
+> **Reminder:** per [`docs/CONTRIBUTING/Compiling.md`](CONTRIBUTING/Compiling.md), on Windows
+> *"There are no external dependencies apart from the Windows SDK"* — Qt is vendored in
+> `qrenderdoc/3rdparty/qt`, so **no Qt installation is needed to build**. Just build
+> `renderdoc.sln` (the `Development | x64` configuration is recommended for day-to-day work). You
+> can compile locally to verify changes.
+
+The MCP sources are registered in every build definition:
+
+- **Windows / MSBuild** — `qrenderdoc/qrenderdoc_local.vcxproj` (the project the solution
+  references) and its `.filters`. The three `.cpp` are `ClCompile`; `MCPServer.h` is a
+  `CustomBuild` entry that runs `moc` because it is a `QObject` (`Q_OBJECT`); `MCPTargetControl.h`
+  is a plain `ClInclude` (no `Q_OBJECT`, so no moc).
+- **Linux / macOS** — `qrenderdoc/CMakeLists.txt` does **not** enumerate sources; it drives
+  `qmake` on `qrenderdoc.pro`, so that `.pro` is the source of truth and lists the MCP `.cpp`
+  (`SOURCES`) and `.h` (`HEADERS`). The only direct file enumeration in CMake is the recursive
+  Apple/Xcode `GLOB` over `Code/`, which already picks up `Code/mcp/` for IDE source grouping. The
+  Linux/Mac build is wired but has not been compiled yet (deferred until on Linux).
+
+---
+
 ## Currently missing features / future improvements
 
 The tool set is still focused on **inspection of an open capture**, now joined by a first
