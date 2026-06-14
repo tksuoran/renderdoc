@@ -60,7 +60,7 @@ good at:
 | Agent transport | **Native MCP** (JSON-RPC over HTTP) | **CLI only** — agent shells out to `rdx.bat` / `bin/rdx`; no MCP transport |
 | What it drives | The **live, already-open** capture in the GUI | Its **own** headless replay session(s) it opens from `.rdc` files |
 | Dependencies | None beyond Qt | Bundles a full Python + `renderdoc.pyd` runtime |
-| Surface area | 53 tools (inspection + data readback + shader debugging + process attach/connect/capture) | 196 `rd.*` tools (read, write, debug, perf, export, remote) |
+| Surface area | 54 tools (inspection + data readback + shader debugging + process attach/connect/capture) | 196 `rd.*` tools (read, write, debug, perf, export, remote) |
 | Capture source | The open capture; or inject into a running **local** process to make new captures | `rd.capture.open_file` / `open_replay`, incl. remote/Android |
 | Mutation | Navigation (`set_event`); opt-in process injection + capture trigger | Shader edit/replace, resource rename, capture trigger, etc. |
 | Sessions | Single (the open one) | Multiple isolated daemon contexts, warm resume |
@@ -74,7 +74,7 @@ against what `rdx-tools` demonstrates is possible through the same underlying Re
 #### Surface area, area by area
 
 The summary above is the high-level shape; the breakdown below is concrete. This fork's column is
-its exact current tool set (53 tools); the `rdx-tools` column is characterised at the `rd.*`
+its exact current tool set (54 tools); the `rdx-tools` column is characterised at the `rd.*`
 *namespace* level, because it wraps the RenderDoc Python API broadly rather than publishing a
 per-tool list (see the note at the end).
 
@@ -86,7 +86,7 @@ per-tool list (see the note at the end).
 | Resources | `list_resources`, `list_textures`, `list_buffers`, `get_resource` | `rd.resource.*` — comparable enumeration, plus resource **rename** (write) |
 | Shaders (reflection / source) | `get_shader`, `get_shader_source`, `disassemble_shader` | `rd.shader.*` — also raw-binary extract and **edit-and-replace** (write) |
 | Shader debugging | `debug_vertex`, `debug_pixel`, `debug_thread` — run a trace to completion | `rd.debug.*` — interactive stepping, breakpoints, watches, expression evaluation |
-| Data readback | `get_buffer_data`, `decode_buffer`, `decode_structured_buffer`, `search_buffer`, `pick_pixel`, `read_texture_region`, `get_texture_data`, `get_texture_minmax`, `get_texture_histogram`, `get_pixel_history`, `get_constant_buffer_contents`, `get_postvs_data`, `get_postvs_outputs` | `rd.texture.*` / `rd.buffer.*` / `rd.mesh.*` — broadly comparable now (raw + structured buffer reads, pattern search, full-subresource texture reads, min/max/histogram, and the full per-vertex post-VS/GS **output** mesh with all varyings via `get_postvs_outputs`). Still ahead on: texture summary stats (`compute_stats`), saving / thumbnailing a subresource to an image, debug overlays, and the assembled VS-**input** mesh (decoding bound vertex buffers through the input layout) |
+| Data readback | `get_buffer_data`, `decode_buffer`, `decode_structured_buffer`, `search_buffer`, `pick_pixel`, `read_texture_region`, `get_texture_data`, `get_texture_minmax`, `get_texture_histogram`, `get_texture_stats`, `get_pixel_history`, `get_constant_buffer_contents`, `get_postvs_data`, `get_postvs_outputs` | `rd.texture.*` / `rd.buffer.*` / `rd.mesh.*` — broadly comparable now (raw + structured buffer reads, pattern search, full-subresource texture reads, min/max/histogram, per-channel summary stats via `get_texture_stats`, and the full per-vertex post-VS/GS **output** mesh with all varyings via `get_postvs_outputs`). Still ahead on: saving / thumbnailing a subresource to an image, debug overlays, and the assembled VS-**input** mesh (decoding bound vertex buffers through the input layout) |
 | Performance | — *(none yet)* | `rd.perf.*` — GPU performance counters, per-event timing, pipeline statistics |
 | Export / artifacts | — *(none yet)* | `rd.export.*` / `rd.util.*` — save textures / buffers / meshes to files, JSON / report export |
 | Diagnostics / macros | `get_debug_messages` (raw validation log) | `rd.diag.check_*` / `rd.macro.*` — opinionated multi-step analyses ("summarize frame", "why is this pixel this colour") |
@@ -112,7 +112,7 @@ per-tool list (see the note at the end).
 
 **Where `rdx-tools` is stronger**
 
-- **Raw breadth.** 196 tools vs 53 — fuller pipeline corners, the assembled VS-input mesh, texture
+- **Raw breadth.** 196 tools vs 54 — fuller pipeline corners, the assembled VS-input mesh, texture
   save / thumbnail / overlays, GPU performance counters, export/report tooling, and `macro` / `diag`
   analyses, most of which this fork still lacks.
 - **Mutation.** Shader **edit-and-replace** and resource rename; this fork is read-only apart from
@@ -279,7 +279,7 @@ explicitly instead: set `VK_ADD_LAYER_PATH` to this build's dir (plus the `DISAB
 
 ## Reference for current capabilities
 
-The 46 inspection, data-readback and shader-debugging tools are **read-only** except `set_event`,
+The 47 inspection, data-readback and shader-debugging tools are **read-only** except `set_event`,
 which only changes the navigation position (and `diff_pipeline_state`, which navigates internally to
 sample two events then restores the original position). The shader-debugging tools run a replay-side
 simulation and reset the replay afterwards, so they do not mutate the capture either. The 7
@@ -378,6 +378,7 @@ run on the replay thread.
 | `get_postvs_data` | `stage`, `instance`, `view`, `offset`, `count` | The post-transform mesh output at the current draw (the data behind the Mesh Viewer's VS Out / GS Out): the decoded clip-space position stream in draw order (resolving the output index buffer + base vertex), plus topology, output vertex count, stride and position format. `stage` is `vsout` (default) or `gsout`. Vertex count capped (default 64 / max 1024). |
 | `get_postvs_outputs` | `stage`, `instance`, `view`, `offset`, `count` | The **full** per-vertex post-transform output at the current draw — every varying the shader produced (`SV_Position` plus `TEXCOORD`/`NORMAL`/`COLOR`/…), not just position. The interleaved layout is derived from the shader's output signature (matching the Mesh Viewer grid, including Vulkan post-VS alignment). Returns an `outputs` layout descriptor and, per output vertex (draw order, resolving the output index buffer), a `values` object mapping each output name to its decoded numeric components. `stage` is `vsout` (default) or `gsout`. Vertex count capped (default 32 / max 1024). |
 | `get_texture_data` | `resourceId` *(required)*, `mip`, `slice`, `sample`, `offset`, `length` | The raw bytes of a whole texture subresource as hex, in one bulk readback, plus metadata: mip dimensions, format, and (for regular formats) bytes-per-pixel and row pitch. Length-capped (default 4096 / max 131072) with offset/length paging. Unlike `read_texture_region` (≤1024 pixels via per-pixel picks) this returns the full subresource efficiently. |
+| `get_texture_stats` | `resourceId` *(required)*, `mip`, `slice`, `sample`, `maxPixels` | Per-channel (R/G/B/A) summary statistics over a texture subresource: min, max, mean, stddev plus counts of NaN, Inf, exactly-0 and exactly-1 values — a fast "is this texture/render target broken?" check. Decodes regular (uncompressed) formats including depth; rejects block-compressed/packed formats (use `get_texture_minmax` / `get_texture_histogram`). sRGB values are reported as raw normalised (no gamma expansion). Texel count capped (default 1,000,000 / max 16,000,000); larger subresources are stride-sampled across the whole image (reports `sampleStride` / `pixelsSampled`). |
 | `search_buffer` | `resourceId` *(required)*, `pattern` *or* `value`+`valueFormat`, `offset`, `length` | Search a buffer for a byte pattern — a hex `pattern` (e.g. `"deadbeef"`), or a typed `value` + `valueFormat` (`float`/`int`/`uint`/…) encoded to bytes. Returns the matching byte offsets (capped at 1000) and total match count. Scanned region bounded (default to end / max 16 MiB). |
 | `decode_structured_buffer` | `resourceId` *(required)*, `fields` *(required)*, `stride`, `offset`, `count` | Decode a buffer as an array of structs given a field layout — `fields` is `[{name, format, byteOffset?}]` plus an optional `stride` — for StructuredBuffers / SSBOs / interleaved vertex data. Each element is a named object. (`decode_buffer` handles a flat array of one format.) Element count capped at 1024. |
 
@@ -564,18 +565,19 @@ A broad set of **actual GPU data** reads now exists (these run on the replay thr
 `uint` indices, etc.), `decode_structured_buffer` (a multi-field struct layout) and `search_buffer`
 (byte-pattern / typed-value search). Textures: `pick_pixel` (one pixel), `read_texture_region` (a
 decoded pixel rectangle), `get_texture_data` (the raw bytes of a whole subresource in one bulk read),
-`get_texture_minmax`, `get_texture_histogram` and `get_pixel_history` (per-fragment modification
-history of a pixel). Shader constants: `get_constant_buffer_contents` (the live, decoded variable
+`get_texture_minmax`, `get_texture_histogram`, `get_texture_stats` (per-channel min/max/mean/stddev +
+NaN/Inf/zero/one counts — a "is this texture broken" check) and `get_pixel_history` (per-fragment
+modification history of a pixel). Shader constants: `get_constant_buffer_contents` (the live, decoded variable
 tree — also push constants / root constants / uniforms). Mesh: `get_postvs_data` (the post-VS /
 post-GS position stream) and `get_postvs_outputs` (the **full** per-vertex post-VS / post-GS output —
 every varying, decoded from the shader's output signature).
 
 What is still missing here:
 
-- **Texture analysis & export** — `get_texture_data` returns the raw subresource bytes, but there is
-  no decoded summary statistic (mean / stddev / NaN-Inf counts, i.e. `rd.texture.compute_stats`),
-  no saving / thumbnailing a subresource to an image file, and no visualisation overlays (wireframe,
-  depth/stencil, quad overdraw, etc.). *(cf. `rd.texture.*`)*
+- **Texture analysis & export** — `get_texture_stats` now gives per-channel decoded summary
+  statistics (min / max / mean / stddev plus NaN / Inf / zero / one counts) for regular formats.
+  Still missing: saving / thumbnailing a subresource to an image file, and visualisation overlays
+  (wireframe, depth/stencil, quad overdraw, etc.). *(cf. `rd.texture.*`)*
 - **Mesh / geometry** — `get_postvs_data` returns the post-VS / post-GS **position** stream, and
   `get_postvs_outputs` now returns the **full** per-vertex output (all varyings, decoded via the
   output signature, with Vulkan post-VS alignment), both in draw order resolving the output index

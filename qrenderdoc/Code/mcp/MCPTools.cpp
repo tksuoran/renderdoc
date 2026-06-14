@@ -28,6 +28,7 @@
 // ICaptureContext::Replay().BlockInvoke (for replay-controller queries).
 
 #include <string.h>
+#include <cmath>
 #include <functional>
 #include <vector>
 #include <QByteArray>
@@ -2943,6 +2944,387 @@ static QJsonObject tool_get_texture_data(ICaptureContext &ctx, QObject *anchor,
   return o;
 }
 
+// Decode one texel of a *regular* (uncompressed, non-packed) format into up to 4 float channel
+// values, in logical RGBA order (BGRA-stored formats are swapped to RGBA). Handles Float (16/32/64),
+// UNorm/UNormSRGB, SNorm, UInt/UScaled and SInt/SScaled at 1/2/4/8-byte component widths. Returns
+// false for block-compressed / packed / depth / typeless formats (callers should reject those).
+static bool decodeTexelToFloats(const ResourceFormat &fmt, const byte *p, float out[4])
+{
+  if(fmt.type != ResourceFormatType::Regular)
+    return false;
+  const int n = (int)fmt.compCount;
+  const int w = (int)fmt.compByteWidth;
+  if(n < 1 || n > 4)
+    return false;
+
+  const CompType ct = fmt.compType;
+  for(int c = 0; c < n; c++)
+  {
+    const byte *cp = p + (size_t)c * (size_t)w;
+    double v = 0.0;
+    if(ct == CompType::Float)
+    {
+      if(w == 4)
+      {
+        float f;
+        memcpy(&f, cp, 4);
+        v = f;
+      }
+      else if(w == 2)
+      {
+        uint16_t h;
+        memcpy(&h, cp, 2);
+        v = (float)rdhalf::make(h);
+      }
+      else if(w == 8)
+      {
+        double d;
+        memcpy(&d, cp, 8);
+        v = d;
+      }
+      else
+      {
+        return false;
+      }
+    }
+    else if(ct == CompType::UNorm || ct == CompType::UNormSRGB)
+    {
+      if(w == 1)
+        v = (double)(*cp) / 255.0;
+      else if(w == 2)
+      {
+        uint16_t x;
+        memcpy(&x, cp, 2);
+        v = (double)x / 65535.0;
+      }
+      else if(w == 4)
+      {
+        uint32_t x;
+        memcpy(&x, cp, 4);
+        v = (double)x / 4294967295.0;
+      }
+      else
+      {
+        return false;
+      }
+    }
+    else if(ct == CompType::SNorm)
+    {
+      if(w == 1)
+      {
+        int8_t x;
+        memcpy(&x, cp, 1);
+        v = x <= -127 ? -1.0 : (double)x / 127.0;
+      }
+      else if(w == 2)
+      {
+        int16_t x;
+        memcpy(&x, cp, 2);
+        v = x <= -32767 ? -1.0 : (double)x / 32767.0;
+      }
+      else if(w == 4)
+      {
+        int32_t x;
+        memcpy(&x, cp, 4);
+        v = (double)x / 2147483647.0;
+        if(v < -1.0)
+          v = -1.0;
+      }
+      else
+      {
+        return false;
+      }
+    }
+    else if(ct == CompType::UInt || ct == CompType::UScaled)
+    {
+      if(w == 1)
+        v = (double)(*cp);
+      else if(w == 2)
+      {
+        uint16_t x;
+        memcpy(&x, cp, 2);
+        v = (double)x;
+      }
+      else if(w == 4)
+      {
+        uint32_t x;
+        memcpy(&x, cp, 4);
+        v = (double)x;
+      }
+      else if(w == 8)
+      {
+        uint64_t x;
+        memcpy(&x, cp, 8);
+        v = (double)x;
+      }
+      else
+      {
+        return false;
+      }
+    }
+    else if(ct == CompType::SInt || ct == CompType::SScaled)
+    {
+      if(w == 1)
+      {
+        int8_t x;
+        memcpy(&x, cp, 1);
+        v = (double)x;
+      }
+      else if(w == 2)
+      {
+        int16_t x;
+        memcpy(&x, cp, 2);
+        v = (double)x;
+      }
+      else if(w == 4)
+      {
+        int32_t x;
+        memcpy(&x, cp, 4);
+        v = (double)x;
+      }
+      else if(w == 8)
+      {
+        int64_t x;
+        memcpy(&x, cp, 8);
+        v = (double)x;
+      }
+      else
+      {
+        return false;
+      }
+    }
+    else if(ct == CompType::Depth)
+    {
+      // regular-type depth: D16 is 16-bit unorm, D32 is 32-bit float
+      if(w == 2)
+      {
+        uint16_t x;
+        memcpy(&x, cp, 2);
+        v = (double)x / 65535.0;
+      }
+      else if(w == 4)
+      {
+        float f;
+        memcpy(&f, cp, 4);
+        v = f;
+      }
+      else
+      {
+        return false;
+      }
+    }
+    else
+    {
+      // Typeless / etc.
+      return false;
+    }
+    out[c] = (float)v;
+  }
+
+  // present results in logical RGBA order
+  if(fmt.BGRAOrder() && n >= 3)
+  {
+    float t = out[0];
+    out[0] = out[2];
+    out[2] = t;
+  }
+  return true;
+}
+
+static QJsonObject tool_get_texture_stats(ICaptureContext &ctx, QObject *anchor,
+                                          const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  const QString idStr = readIdArg(args);
+  if(idStr.isEmpty())
+  {
+    isError = true;
+    return errorObj(lit("Missing required argument 'resourceId' (a texture id from list_textures)."));
+  }
+
+  const uint32_t mip = (uint32_t)args.value(lit("mip")).toInt(0);
+  const uint32_t slice = (uint32_t)args.value(lit("slice")).toInt(0);
+  const uint32_t sample = (uint32_t)args.value(lit("sample")).toInt(0);
+  int maxPixels = args.value(lit("maxPixels")).toInt(1000000);
+  if(maxPixels < 1)
+    maxPixels = 1;
+  if(maxPixels > 16000000)
+    maxPixels = 16000000;
+
+  ResourceId id;
+  bool found = false;
+  ResourceFormat fmt;
+  uint32_t w = 0, h = 0, d = 0;
+  GUIInvoke::blockcall(anchor, [&]() {
+    if(!resolveResourceId(ctx, idStr, id))
+      return;
+    TextureDescription *t = ctx.GetTexture(id);
+    if(!t)
+      return;
+    found = true;
+    fmt = t->format;
+    w = t->width;
+    h = t->height;
+    d = t->depth;
+  });
+
+  if(!found)
+  {
+    isError = true;
+    return errorObj(lit("No texture found with id ") + idStr);
+  }
+
+  if(fmt.Special())
+  {
+    isError = true;
+    return errorObj(
+        lit("Statistics are only computed for regular (uncompressed, non-packed) formats; '") +
+        qs(fmt.Name()) +
+        lit("' is block-compressed/packed/planar. Use get_texture_minmax / get_texture_histogram "
+            "instead."));
+  }
+
+  const uint32_t elemSize = fmt.ElementSize();
+  if(elemSize == 0)
+  {
+    isError = true;
+    return errorObj(lit("Could not determine the texel size for format '") + qs(fmt.Name()) +
+                    lit("'."));
+  }
+
+  bytebuf data;
+  ctx.Replay().BlockInvoke(
+      [&](IReplayController *r) { data = r->GetTextureData(id, Subresource(mip, slice, sample)); });
+
+  const uint64_t total = data.size();
+  const uint64_t texelCount = total / elemSize;
+
+  uint32_t mipW = w >> mip, mipH = h >> mip, mipD = d >> mip;
+  if(mipW < 1)
+    mipW = 1;
+  if(mipH < 1)
+    mipH = 1;
+  if(mipD < 1)
+    mipD = 1;
+
+  const int channels = (int)fmt.compCount;
+
+  // stride-sample across the whole subresource so a cap still covers the full image
+  uint64_t stride = 1;
+  if(texelCount > (uint64_t)maxPixels)
+    stride = (texelCount + (uint64_t)maxPixels - 1) / (uint64_t)maxPixels;
+
+  double sum[4] = {0, 0, 0, 0};
+  double sumsq[4] = {0, 0, 0, 0};
+  double mn[4] = {0, 0, 0, 0};
+  double mx[4] = {0, 0, 0, 0};
+  qint64 finiteCount[4] = {0, 0, 0, 0};
+  qint64 nanCount[4] = {0, 0, 0, 0};
+  qint64 infCount[4] = {0, 0, 0, 0};
+  qint64 zeroCount[4] = {0, 0, 0, 0};
+  qint64 oneCount[4] = {0, 0, 0, 0};
+
+  qint64 sampled = 0;
+  bool anyDecoded = false;
+  for(uint64_t i = 0; i < texelCount; i += stride)
+  {
+    const byte *p = data.data() + (size_t)(i * elemSize);
+    float comps[4] = {0, 0, 0, 0};
+    if(!decodeTexelToFloats(fmt, p, comps))
+      continue;
+    anyDecoded = true;
+    sampled++;
+    for(int c = 0; c < channels; c++)
+    {
+      const float f = comps[c];
+      if(std::isnan(f))
+      {
+        nanCount[c]++;
+      }
+      else if(std::isinf(f))
+      {
+        infCount[c]++;
+      }
+      else
+      {
+        if(finiteCount[c] == 0 || f < mn[c])
+          mn[c] = f;
+        if(finiteCount[c] == 0 || f > mx[c])
+          mx[c] = f;
+        sum[c] += f;
+        sumsq[c] += (double)f * (double)f;
+        if(f == 0.0f)
+          zeroCount[c]++;
+        if(f == 1.0f)
+          oneCount[c]++;
+        finiteCount[c]++;
+      }
+    }
+  }
+
+  QJsonObject o;
+  o[lit("resource")] = idStr;
+  o[lit("mip")] = (qint64)mip;
+  o[lit("slice")] = (qint64)slice;
+  o[lit("sample")] = (qint64)sample;
+  o[lit("width")] = (qint64)mipW;
+  o[lit("height")] = (qint64)mipH;
+  o[lit("depth")] = (qint64)mipD;
+  o[lit("format")] = qs(fmt.Name());
+  o[lit("channels")] = channels;
+  o[lit("texelCount")] = (qint64)texelCount;
+  o[lit("pixelsSampled")] = sampled;
+  o[lit("sampleStride")] = (qint64)stride;
+  o[lit("sampled")] = (stride > 1);
+
+  if(!anyDecoded)
+  {
+    o[lit("note")] = lit("No texels could be decoded for this format.");
+    o[lit("stats")] = QJsonArray();
+    return o;
+  }
+
+  static const char *chNames[4] = {"R", "G", "B", "A"};
+  QJsonArray stats;
+  for(int c = 0; c < channels; c++)
+  {
+    QJsonObject s;
+    s[lit("channel")] = QString::fromLatin1(chNames[c]);
+    if(finiteCount[c] > 0)
+    {
+      const double mean = sum[c] / (double)finiteCount[c];
+      double var = sumsq[c] / (double)finiteCount[c] - mean * mean;
+      if(var < 0.0)
+        var = 0.0;
+      s[lit("min")] = mn[c];
+      s[lit("max")] = mx[c];
+      s[lit("mean")] = mean;
+      s[lit("stddev")] = std::sqrt(var);
+    }
+    else
+    {
+      s[lit("min")] = QJsonValue();
+      s[lit("max")] = QJsonValue();
+      s[lit("mean")] = QJsonValue();
+      s[lit("stddev")] = QJsonValue();
+    }
+    s[lit("finite")] = finiteCount[c];
+    s[lit("nan")] = nanCount[c];
+    s[lit("inf")] = infCount[c];
+    s[lit("zero")] = zeroCount[c];
+    s[lit("one")] = oneCount[c];
+    stats.append(s);
+  }
+  o[lit("stats")] = stats;
+  return o;
+}
+
 // Parse a hex byte string (optionally "0x"-prefixed / whitespace-separated) into raw bytes.
 static bool parseHexBytes(const QString &in, QByteArray &out)
 {
@@ -5436,6 +5818,29 @@ QJsonArray MCPServer::toolDefinitions()
 
   {
     QJsonObject props;
+    props[lit("resourceId")] = prop(lit("string"), lit("The texture resource id (from "
+                                                       "list_textures)."));
+    props[lit("mip")] = prop(lit("integer"), lit("Mip level (default 0)."));
+    props[lit("slice")] = prop(lit("integer"), lit("Array/3D/cubemap slice (default 0)."));
+    props[lit("sample")] = prop(lit("integer"), lit("Sample index for an MSAA texture (default 0)."));
+    props[lit("maxPixels")] = prop(lit("integer"), lit("Cap on texels to process (default 1000000, "
+                                                       "max 16000000). If the subresource is larger "
+                                                       "it is stride-sampled across the whole "
+                                                       "image."));
+    tools.append(toolDef(
+        lit("get_texture_stats"),
+        lit("Compute per-channel summary statistics over a texture subresource (one mip/slice/"
+            "sample): min, max, mean, stddev plus counts of NaN, Inf, exactly-0 and exactly-1 "
+            "values - a fast sanity check for whether a texture/render target is broken (all "
+            "black/white, full of NaNs, uninitialised, etc.). Decodes regular (uncompressed) "
+            "formats; rejects block-compressed/packed formats (use get_texture_minmax / "
+            "get_texture_histogram for those). Texel count is capped; larger subresources are "
+            "stride-sampled across the whole image (reports sampleStride and pixelsSampled)."),
+        props, QStringList() << lit("resourceId")));
+  }
+
+  {
+    QJsonObject props;
     props[lit("resourceId")] = prop(lit("string"), lit("The buffer resource id (from list_buffers)."));
     props[lit("pattern")] = prop(lit("string"), lit("Byte pattern to find, as a hex string (e.g. "
                                                     "\"deadbeef\" or \"00 00 80 3f\")."));
@@ -5742,6 +6147,8 @@ bool MCPServer::callTool(const QString &name, const QJsonObject &args, QJsonObje
     payload = tool_get_postvs_outputs(m_Ctx, this, args, isError);
   else if(name == lit("get_texture_data"))
     payload = tool_get_texture_data(m_Ctx, this, args, isError);
+  else if(name == lit("get_texture_stats"))
+    payload = tool_get_texture_stats(m_Ctx, this, args, isError);
   else if(name == lit("search_buffer"))
     payload = tool_search_buffer(m_Ctx, this, args, isError);
   else if(name == lit("decode_structured_buffer"))

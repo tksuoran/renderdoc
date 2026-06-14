@@ -81,8 +81,9 @@ hex), `decode_buffer` (typed element arrays — `float3` positions, `uint` indic
 `decode_structured_buffer` (a multi-field struct layout — StructuredBuffers / SSBOs / interleaved
 vertex data), `search_buffer` (byte-pattern / typed-value search), `pick_pixel` (one texture pixel),
 `read_texture_region` (a decoded pixel rectangle), `get_texture_data` (raw bytes of a whole
-subresource in one bulk read), `get_texture_minmax`, `get_texture_histogram`, `get_pixel_history`
-(per-fragment modification history of a pixel), `get_constant_buffer_contents` (the live, decoded
+subresource in one bulk read), `get_texture_minmax`, `get_texture_histogram`, `get_texture_stats`
+(per-channel min/max/mean/stddev + NaN/Inf/zero/one counts — a quick "is this texture broken" check),
+`get_pixel_history` (per-fragment modification history of a pixel), `get_constant_buffer_contents` (the live, decoded
 constant-block variable tree — also push constants / root constants / uniforms), `get_postvs_data`
 (the post-VS / post-GS mesh output — the decoded clip-space position stream in draw order, behind the
 Mesh Viewer's VS Out / GS Out) and `get_postvs_outputs` (the **full** per-vertex post-VS / post-GS
