@@ -66,7 +66,9 @@ what `PipeState` abstracts away: `get_multisample_state` (MSAA, all APIs), `get_
 root constants) and `get_root_signature` (D3D12 only).
 
 Data readback (actual GPU data, run on the replay thread): `get_buffer_data` (raw buffer bytes as
-hex), `pick_pixel` (one texture pixel), `get_texture_minmax` (value range over a subresource) and
+hex), `decode_buffer` (typed element arrays — `float3` positions, `uint` indices, …), `pick_pixel`
+(one texture pixel), `read_texture_region` (a decoded pixel rectangle), `get_texture_minmax`,
+`get_texture_histogram`, `get_pixel_history` (per-fragment modification history of a pixel) and
 `get_constant_buffer_contents` (the live, decoded constant-block variable tree — also push
 constants / root constants / uniforms).
 

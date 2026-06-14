@@ -60,7 +60,7 @@ good at:
 | Agent transport | **Native MCP** (JSON-RPC over HTTP) | **CLI only** — agent shells out to `rdx.bat` / `bin/rdx`; no MCP transport |
 | What it drives | The **live, already-open** capture in the GUI | Its **own** headless replay session(s) it opens from `.rdc` files |
 | Dependencies | None beyond Qt | Bundles a full Python + `renderdoc.pyd` runtime |
-| Surface area | 36 tools (inspection + data readback + process attach/connect/capture) | ~196 `rd.*` tools (read, write, debug, perf, export, remote) |
+| Surface area | 40 tools (inspection + data readback + process attach/connect/capture) | ~196 `rd.*` tools (read, write, debug, perf, export, remote) |
 | Capture source | The open capture; or inject into a running **local** process to make new captures | `rd.capture.open_file` / `open_replay`, incl. remote/Android |
 | Mutation | Navigation (`set_event`); opt-in process injection + capture trigger | Shader edit/replace, resource rename, capture trigger, etc. |
 | Sessions | Single (the open one) | Multiple isolated daemon contexts, warm resume |
@@ -220,7 +220,7 @@ explicitly instead: set `VK_ADD_LAYER_PATH` to this build's dir (plus the `DISAB
 
 ## Reference for current capabilities
 
-The 29 inspection and data-readback tools are **read-only** except `set_event`, which only changes
+The 33 inspection and data-readback tools are **read-only** except `set_event`, which only changes
 the navigation position. The 7 [process attach & capture](#process-attach--capture) tools are the
 exception: they inject into / connect to and capture from a running process. Resource IDs are
 exchanged as their string form (e.g. `"ResourceId::1234"`) produced by the `list_*` tools and
@@ -286,8 +286,12 @@ run on the replay thread.
 | Tool | Arguments | Returns |
 |---|---|---|
 | `get_buffer_data` | `resourceId` *(required)*, `offset`, `length` | Raw bytes of a buffer as a hex string (length-capped, default 256 / max 65536), plus total buffer size and a `truncated` flag. |
+| `decode_buffer` | `resourceId` *(required)*, `format` *(required)*, `offset`, `count` | A buffer decoded as an array of typed elements (e.g. `float3` positions, `uint` indices). Numeric values, element count capped at 4096. |
 | `pick_pixel` | `resourceId` *(required)*, `x` *(required)*, `y` *(required)*, `mip`, `slice`, `sample` | The RGBA value of one texture pixel (top-left origin), interpreted per the texture's component type. |
+| `read_texture_region` | `resourceId` *(required)*, `x`, `y`, `width`, `height`, `mip`, `slice`, `sample` | Decoded RGBA pixels over a rectangle, as rows of pixels. `width*height` ≤ 1024. |
 | `get_texture_minmax` | `resourceId` *(required)*, `mip`, `slice`, `sample` | The minimum and maximum RGBA values across a texture subresource. |
+| `get_texture_histogram` | `resourceId` *(required)*, `mip`, `slice`, `sample`, `minValue`, `maxValue`, `channels` | Bucket counts over the value range (auto-derived from min/max unless given) for the selected channels. |
+| `get_pixel_history` | `resourceId` *(required)*, `x` *(required)*, `y` *(required)*, `mip`, `slice`, `sample` | Per-fragment modification history of one pixel: event id, primitive, pass/fail reasons, and pre/shader-out/post colour-depth-stencil. Needs `pixelHistory` support. |
 | `get_constant_buffer_contents` | `stage` *(required)*, `slot`, `arrayIndex` | The live, decoded variable tree of a bound constant block (named, typed scalars/vectors/matrices/structs/arrays). Also covers push constants / root constants / uniforms. |
 
 ### Diagnostics
@@ -468,17 +472,20 @@ capabilities, which prove these are reachable through the same RenderDoc API sur
 
 ### Data readback
 
-A first set of **actual GPU data** reads now exists (these run on the replay thread):
-`get_buffer_data` (raw buffer bytes as hex), `pick_pixel` (one texture pixel), `get_texture_minmax`
-(value range over a subresource) and `get_constant_buffer_contents` (the live, decoded constant
-block variable tree — also push constants / root constants / uniforms).
+A broad set of **actual GPU data** reads now exists (these run on the replay thread). Buffers:
+`get_buffer_data` (raw bytes as hex) and `decode_buffer` (typed element arrays — `float3` positions,
+`uint` indices, etc.). Textures: `pick_pixel` (one pixel), `read_texture_region` (a decoded pixel
+rectangle), `get_texture_minmax`, `get_texture_histogram` and `get_pixel_history` (per-fragment
+modification history of a pixel). Shader constants: `get_constant_buffer_contents` (the live,
+decoded variable tree — also push constants / root constants / uniforms).
 
 What is still missing here:
 
-- **Texture contents & analysis** — full region/subresource pixel readback (only single-pixel and
-  min/max so far), histogram, per-pixel history, thumbnails, overlays. *(cf. `rd.texture.*`)*
-- **Buffer contents** — structured (format-decoded) reads and pattern search; `get_buffer_data`
-  currently returns only raw bytes. *(cf. `rd.buffer.*`)*
+- **Texture contents & analysis** — saving/thumbnailing whole subresources to an image, and the
+  visualisation overlays (wireframe, depth/stencil, quad overdraw, etc.). Region readback is by
+  repeated single-pixel pick, so it is bounded to small rectangles. *(cf. `rd.texture.*`)*
+- **Buffer contents** — full struct-layout decode (using a buffer's declared layout) and byte
+  pattern search; `decode_buffer` handles flat arrays of a single element format. *(cf. `rd.buffer.*`)*
 - **Mesh / geometry** — post-VS and post-GS vertex data, decoded vertex/index buffers, the
   drawcall mesh config used by the Mesh Viewer. *(cf. `rd.mesh.*`)*
 

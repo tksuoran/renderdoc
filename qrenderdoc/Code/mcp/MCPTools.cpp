@@ -27,6 +27,7 @@
 // GUIInvoke::blockcall (to read CaptureContext cached data) and into the replay thread via
 // ICaptureContext::Replay().BlockInvoke (for replay-controller queries).
 
+#include <string.h>
 #include <QByteArray>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -1638,6 +1639,589 @@ static QJsonObject tool_get_constant_buffer_contents(ICaptureContext &ctx, QObje
   return o;
 }
 
+// Serialise a pixel-history ModificationValue (the colour interpreted per the texture's type, plus
+// depth/stencil).
+static QJsonObject modValueJson(const ModificationValue &m, CompType ct)
+{
+  QJsonObject o;
+  o[lit("color")] = pixelValueJson(m.col, ct);
+  o[lit("depth")] = m.depth;
+  o[lit("stencil")] = m.stencil;
+  return o;
+}
+
+// A simple buffer element format (e.g. "float3", "uint", "half2") for decode_buffer.
+struct BufElemFormat
+{
+  int components = 1;
+  int compSize = 4;
+  bool isFloat = true;
+  bool isHalf = false;
+  bool isSigned = true;
+};
+
+static bool parseBufferFormat(const QString &fmt, BufElemFormat &out)
+{
+  QString s = fmt.trimmed().toLower();
+  if(s.isEmpty())
+    return false;
+
+  out.components = 1;
+  const QChar last = s.at(s.length() - 1);
+  if(last.isDigit())
+  {
+    out.components = last.digitValue();
+    s.chop(1);
+  }
+  if(out.components < 1 || out.components > 4)
+    return false;
+
+  if(s == lit("float") || s == lit("float32") || s == lit("f32"))
+  {
+    out.isFloat = true;
+    out.isHalf = false;
+    out.compSize = 4;
+  }
+  else if(s == lit("half") || s == lit("float16") || s == lit("f16"))
+  {
+    out.isFloat = true;
+    out.isHalf = true;
+    out.compSize = 2;
+  }
+  else if(s == lit("uint") || s == lit("uint32") || s == lit("u32"))
+  {
+    out.isFloat = false;
+    out.isSigned = false;
+    out.compSize = 4;
+  }
+  else if(s == lit("int") || s == lit("int32") || s == lit("i32") || s == lit("sint"))
+  {
+    out.isFloat = false;
+    out.isSigned = true;
+    out.compSize = 4;
+  }
+  else if(s == lit("ushort") || s == lit("uint16") || s == lit("u16"))
+  {
+    out.isFloat = false;
+    out.isSigned = false;
+    out.compSize = 2;
+  }
+  else if(s == lit("short") || s == lit("int16") || s == lit("i16"))
+  {
+    out.isFloat = false;
+    out.isSigned = true;
+    out.compSize = 2;
+  }
+  else if(s == lit("ubyte") || s == lit("uint8") || s == lit("u8"))
+  {
+    out.isFloat = false;
+    out.isSigned = false;
+    out.compSize = 1;
+  }
+  else if(s == lit("byte") || s == lit("sbyte") || s == lit("int8") || s == lit("i8"))
+  {
+    out.isFloat = false;
+    out.isSigned = true;
+    out.compSize = 1;
+  }
+  else
+  {
+    return false;
+  }
+  return true;
+}
+
+static QJsonValue decodeBufferComponent(const byte *p, const BufElemFormat &f)
+{
+  if(f.isFloat)
+  {
+    if(f.isHalf)
+    {
+      uint16_t h;
+      memcpy(&h, p, 2);
+      return (double)(float)rdhalf::make(h);
+    }
+    float v;
+    memcpy(&v, p, 4);
+    return (double)v;
+  }
+  if(f.isSigned)
+  {
+    if(f.compSize == 4)
+    {
+      int32_t v;
+      memcpy(&v, p, 4);
+      return v;
+    }
+    if(f.compSize == 2)
+    {
+      int16_t v;
+      memcpy(&v, p, 2);
+      return (int)v;
+    }
+    int8_t v;
+    memcpy(&v, p, 1);
+    return (int)v;
+  }
+  if(f.compSize == 4)
+  {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return (qint64)v;
+  }
+  if(f.compSize == 2)
+  {
+    uint16_t v;
+    memcpy(&v, p, 2);
+    return (qint64)v;
+  }
+  uint8_t v;
+  memcpy(&v, p, 1);
+  return (qint64)v;
+}
+
+static QJsonObject tool_read_texture_region(ICaptureContext &ctx, QObject *anchor,
+                                            const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  const QString idStr = readIdArg(args);
+  if(idStr.isEmpty())
+  {
+    isError = true;
+    return errorObj(lit("Missing required argument 'resourceId' (a texture id from a list_* tool)."));
+  }
+
+  const uint32_t x = (uint32_t)args.value(lit("x")).toDouble(0);
+  const uint32_t y = (uint32_t)args.value(lit("y")).toDouble(0);
+  uint32_t width = (uint32_t)args.value(lit("width")).toInt(8);
+  uint32_t height = (uint32_t)args.value(lit("height")).toInt(8);
+  const uint32_t mip = (uint32_t)args.value(lit("mip")).toInt(0);
+  const uint32_t slice = (uint32_t)args.value(lit("slice")).toInt(0);
+  const uint32_t sample = (uint32_t)args.value(lit("sample")).toInt(0);
+
+  if(width < 1)
+    width = 1;
+  if(height < 1)
+    height = 1;
+
+  ResourceId id;
+  bool found = false;
+  CompType ct = CompType::Float;
+  uint32_t texW = 0, texH = 0;
+  GUIInvoke::blockcall(anchor, [&]() {
+    if(!resolveResourceId(ctx, idStr, id))
+      return;
+    TextureDescription *t = ctx.GetTexture(id);
+    if(!t)
+      return;
+    found = true;
+    ct = t->format.compType;
+    texW = t->width;
+    texH = t->height;
+  });
+
+  if(!found)
+  {
+    isError = true;
+    return errorObj(lit("No texture found with id ") + idStr);
+  }
+
+  // clamp the region to the (mip 0) texture bounds
+  uint32_t mipW = texW >> mip, mipH = texH >> mip;
+  if(mipW < 1)
+    mipW = 1;
+  if(mipH < 1)
+    mipH = 1;
+  if(x >= mipW || y >= mipH)
+  {
+    isError = true;
+    return errorObj(lit("Region origin is outside the texture/mip bounds."));
+  }
+  if(x + width > mipW)
+    width = mipW - x;
+  if(y + height > mipH)
+    height = mipH - y;
+
+  if((uint64_t)width * height > 1024)
+  {
+    isError = true;
+    return errorObj(lit("Region too large: width*height must be <= 1024 pixels (each pixel is a "
+                        "separate readback). Reduce width/height or call multiple times."));
+  }
+
+  const Subresource sub(mip, slice, sample);
+
+  // all picks run in a single replay-thread hop
+  QJsonArray rows;
+  ctx.Replay().BlockInvoke([&](IReplayController *r) {
+    for(uint32_t j = 0; j < height; j++)
+    {
+      QJsonArray row;
+      for(uint32_t i = 0; i < width; i++)
+      {
+        PixelValue pv = r->PickPixel(id, x + i, y + j, sub, CompType::Typeless);
+        row.append(pixelValueJson(pv, ct));
+      }
+      rows.append(row);
+    }
+  });
+
+  QJsonObject o;
+  o[lit("resource")] = idStr;
+  o[lit("x")] = (qint64)x;
+  o[lit("y")] = (qint64)y;
+  o[lit("width")] = (qint64)width;
+  o[lit("height")] = (qint64)height;
+  o[lit("mip")] = (qint64)mip;
+  o[lit("slice")] = (qint64)slice;
+  o[lit("sample")] = (qint64)sample;
+  o[lit("componentType")] = ToQStr(ct);
+  o[lit("pixels")] = rows;
+  return o;
+}
+
+static QJsonObject tool_get_texture_histogram(ICaptureContext &ctx, QObject *anchor,
+                                              const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  const QString idStr = readIdArg(args);
+  if(idStr.isEmpty())
+  {
+    isError = true;
+    return errorObj(lit("Missing required argument 'resourceId' (a texture id from a list_* tool)."));
+  }
+
+  const uint32_t mip = (uint32_t)args.value(lit("mip")).toInt(0);
+  const uint32_t slice = (uint32_t)args.value(lit("slice")).toInt(0);
+  const uint32_t sample = (uint32_t)args.value(lit("sample")).toInt(0);
+
+  rdcfixedarray<bool, 4> channels;
+  channels[0] = channels[1] = channels[2] = true;
+  channels[3] = false;
+  if(args.value(lit("channels")).isArray())
+  {
+    const QJsonArray ch = args.value(lit("channels")).toArray();
+    for(int i = 0; i < 4 && i < ch.size(); i++)
+      channels[i] = ch[i].toBool();
+  }
+
+  const bool hasMin = args.contains(lit("minValue"));
+  const bool hasMax = args.contains(lit("maxValue"));
+  float minval = (float)args.value(lit("minValue")).toDouble(0.0);
+  float maxval = (float)args.value(lit("maxValue")).toDouble(1.0);
+
+  ResourceId id;
+  bool found = false;
+  CompType ct = CompType::Float;
+  GUIInvoke::blockcall(anchor, [&]() {
+    if(!resolveResourceId(ctx, idStr, id))
+      return;
+    TextureDescription *t = ctx.GetTexture(id);
+    if(!t)
+      return;
+    found = true;
+    ct = t->format.compType;
+  });
+
+  if(!found)
+  {
+    isError = true;
+    return errorObj(lit("No texture found with id ") + idStr);
+  }
+
+  const Subresource sub(mip, slice, sample);
+
+  rdcarray<uint32_t> buckets;
+  ctx.Replay().BlockInvoke([&](IReplayController *r) {
+    // auto-derive the value range from the actual min/max if not supplied
+    if(!hasMin || !hasMax)
+    {
+      rdcpair<PixelValue, PixelValue> mm = r->GetMinMax(id, sub, CompType::Typeless);
+      float lo = 0.0f, hi = 0.0f;
+      bool first = true;
+      for(int c = 0; c < 4; c++)
+      {
+        if(!channels[c])
+          continue;
+        float cmin, cmax;
+        if(ct == CompType::UInt)
+        {
+          cmin = (float)mm.first.uintValue[c];
+          cmax = (float)mm.second.uintValue[c];
+        }
+        else if(ct == CompType::SInt)
+        {
+          cmin = (float)mm.first.intValue[c];
+          cmax = (float)mm.second.intValue[c];
+        }
+        else
+        {
+          cmin = mm.first.floatValue[c];
+          cmax = mm.second.floatValue[c];
+        }
+        if(first || cmin < lo)
+          lo = cmin;
+        if(first || cmax > hi)
+          hi = cmax;
+        first = false;
+      }
+      if(!hasMin)
+        minval = lo;
+      if(!hasMax)
+        maxval = hi;
+    }
+
+    if(maxval <= minval)
+      maxval = minval + 1.0f;
+
+    buckets = r->GetHistogram(id, sub, CompType::Typeless, minval, maxval, channels);
+  });
+
+  QJsonArray ch;
+  for(int i = 0; i < 4; i++)
+    ch.append(channels[i]);
+  QJsonArray bucketArr;
+  for(uint32_t b : buckets)
+    bucketArr.append((qint64)b);
+
+  QJsonObject o;
+  o[lit("resource")] = idStr;
+  o[lit("mip")] = (qint64)mip;
+  o[lit("slice")] = (qint64)slice;
+  o[lit("sample")] = (qint64)sample;
+  o[lit("componentType")] = ToQStr(ct);
+  o[lit("minValue")] = minval;
+  o[lit("maxValue")] = maxval;
+  o[lit("channels")] = ch;
+  o[lit("bucketCount")] = bucketArr.size();
+  o[lit("buckets")] = bucketArr;
+  return o;
+}
+
+static QJsonObject tool_get_pixel_history(ICaptureContext &ctx, QObject *anchor,
+                                          const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  const QString idStr = readIdArg(args);
+  if(idStr.isEmpty())
+  {
+    isError = true;
+    return errorObj(lit("Missing required argument 'resourceId' (a texture id from a list_* tool)."));
+  }
+  if(!args.contains(lit("x")) || !args.contains(lit("y")))
+  {
+    isError = true;
+    return errorObj(lit("Missing required arguments 'x' and 'y' (pixel coordinates, top-left origin)."));
+  }
+
+  const uint32_t x = (uint32_t)args.value(lit("x")).toDouble();
+  const uint32_t y = (uint32_t)args.value(lit("y")).toDouble();
+  const uint32_t mip = (uint32_t)args.value(lit("mip")).toInt(0);
+  const uint32_t slice = (uint32_t)args.value(lit("slice")).toInt(0);
+  const uint32_t sample = (uint32_t)args.value(lit("sample")).toInt(0);
+
+  ResourceId id;
+  bool found = false;
+  bool supported = false;
+  CompType ct = CompType::Float;
+  GUIInvoke::blockcall(anchor, [&]() {
+    supported = ctx.APIProps().pixelHistory;
+    if(!resolveResourceId(ctx, idStr, id))
+      return;
+    TextureDescription *t = ctx.GetTexture(id);
+    if(!t)
+      return;
+    found = true;
+    ct = t->format.compType;
+  });
+
+  if(!found)
+  {
+    isError = true;
+    return errorObj(lit("No texture found with id ") + idStr);
+  }
+  if(!supported)
+  {
+    isError = true;
+    return errorObj(lit("Pixel history is not supported for this capture/replay (see "
+                        "get_api_properties.pixelHistory)."));
+  }
+
+  const Subresource sub(mip, slice, sample);
+  rdcarray<PixelModification> history;
+  ctx.Replay().BlockInvoke(
+      [&](IReplayController *r) { history = r->PixelHistory(id, x, y, sub, CompType::Typeless); });
+
+  QJsonArray arr;
+  const int cap = 1000;
+  bool truncated = false;
+  for(const PixelModification &pm : history)
+  {
+    if(arr.size() >= cap)
+    {
+      truncated = true;
+      break;
+    }
+    QJsonObject e;
+    e[lit("eventId")] = (qint64)pm.eventId;
+    e[lit("primitiveId")] = (qint64)pm.primitiveID;
+    e[lit("fragIndex")] = (qint64)pm.fragIndex;
+    e[lit("passed")] = pm.Passed();
+    if(pm.shaderDiscarded)
+      e[lit("shaderDiscarded")] = true;
+    if(pm.depthTestFailed)
+      e[lit("depthTestFailed")] = true;
+    if(pm.stencilTestFailed)
+      e[lit("stencilTestFailed")] = true;
+    if(pm.backfaceCulled)
+      e[lit("backfaceCulled")] = true;
+    if(pm.scissorClipped)
+      e[lit("scissorClipped")] = true;
+    if(pm.depthClipped)
+      e[lit("depthClipped")] = true;
+    if(pm.depthBoundsFailed)
+      e[lit("depthBoundsFailed")] = true;
+    if(pm.viewClipped)
+      e[lit("viewClipped")] = true;
+    if(pm.sampleMasked)
+      e[lit("sampleMasked")] = true;
+    if(pm.unboundPS)
+      e[lit("unboundPS")] = true;
+    if(pm.directShaderWrite)
+      e[lit("directShaderWrite")] = true;
+    e[lit("preMod")] = modValueJson(pm.preMod, ct);
+    e[lit("shaderOut")] = modValueJson(pm.shaderOut, ct);
+    e[lit("postMod")] = modValueJson(pm.postMod, ct);
+    arr.append(e);
+  }
+
+  QJsonObject o;
+  o[lit("resource")] = idStr;
+  o[lit("x")] = (qint64)x;
+  o[lit("y")] = (qint64)y;
+  o[lit("mip")] = (qint64)mip;
+  o[lit("slice")] = (qint64)slice;
+  o[lit("sample")] = (qint64)sample;
+  o[lit("componentType")] = ToQStr(ct);
+  o[lit("returned")] = arr.size();
+  if(truncated)
+    o[lit("truncated")] = true;
+  o[lit("modifications")] = arr;
+  return o;
+}
+
+static QJsonObject tool_decode_buffer(ICaptureContext &ctx, QObject *anchor, const QJsonObject &args,
+                                      bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  const QString idStr = readIdArg(args);
+  if(idStr.isEmpty())
+  {
+    isError = true;
+    return errorObj(lit("Missing required argument 'resourceId' (a buffer id from a list_* tool)."));
+  }
+
+  BufElemFormat fmt;
+  if(!parseBufferFormat(args.value(lit("format")).toString(), fmt))
+  {
+    isError = true;
+    return errorObj(lit("Missing or invalid 'format'. Use e.g. float, float2..float4, half2, int, "
+                        "uint, short, ushort, byte, ubyte (optionally with a 1-4 component suffix)."));
+  }
+
+  const uint64_t offset = (uint64_t)args.value(lit("offset")).toDouble(0);
+  const int elemSize = fmt.compSize * fmt.components;
+
+  int count = args.value(lit("count")).toInt(0);    // 0 = as many as fit (capped)
+
+  ResourceId id;
+  bool found = false;
+  uint64_t bufLen = 0;
+  GUIInvoke::blockcall(anchor, [&]() {
+    if(!resolveResourceId(ctx, idStr, id))
+      return;
+    BufferDescription *b = ctx.GetBuffer(id);
+    if(!b)
+      return;
+    found = true;
+    bufLen = b->length;
+  });
+
+  if(!found)
+  {
+    isError = true;
+    return errorObj(lit("No buffer found with id ") + idStr);
+  }
+
+  uint64_t avail = (offset < bufLen) ? (bufLen - offset) : 0;
+  int maxCount = (int)(avail / (uint64_t)elemSize);
+  if(count <= 0 || count > maxCount)
+    count = maxCount;
+  if(count > 4096)
+    count = 4096;
+
+  const uint64_t readLen = (uint64_t)count * (uint64_t)elemSize;
+
+  bytebuf data;
+  if(readLen > 0)
+    ctx.Replay().BlockInvoke(
+        [&](IReplayController *r) { data = r->GetBufferData(id, offset, readLen); });
+
+  const byte *p = data.data();
+  const int have = (int)(data.size() / (size_t)elemSize);
+
+  QJsonArray elems;
+  for(int e = 0; e < have; e++)
+  {
+    if(fmt.components == 1)
+    {
+      elems.append(decodeBufferComponent(p + (size_t)e * elemSize, fmt));
+    }
+    else
+    {
+      QJsonArray comps;
+      for(int c = 0; c < fmt.components; c++)
+        comps.append(decodeBufferComponent(p + (size_t)e * elemSize + (size_t)c * fmt.compSize, fmt));
+      elems.append(comps);
+    }
+  }
+
+  QJsonObject o;
+  o[lit("resource")] = idStr;
+  o[lit("format")] = args.value(lit("format")).toString();
+  o[lit("byteOffset")] = (qint64)offset;
+  o[lit("elementByteSize")] = elemSize;
+  o[lit("bufferByteLength")] = (qint64)bufLen;
+  o[lit("returnedElements")] = elems.size();
+  o[lit("truncated")] = (offset + readLen < bufLen);
+  o[lit("elements")] = elems;
+  return o;
+}
+
 static QJsonObject tool_list_resources(ICaptureContext &ctx, QObject *anchor,
                                        const QJsonObject &args, bool &isError)
 {
@@ -2705,6 +3289,82 @@ QJsonArray MCPServer::toolDefinitions()
   }
 
   {
+    QJsonObject props;
+    props[lit("resourceId")] = prop(lit("string"), lit("The texture resource id (from "
+                                                       "list_textures)."));
+    props[lit("x")] = prop(lit("integer"), lit("Region origin x (top-left origin, default 0)."));
+    props[lit("y")] = prop(lit("integer"), lit("Region origin y (top-left origin, default 0)."));
+    props[lit("width")] = prop(lit("integer"), lit("Region width in pixels (default 8)."));
+    props[lit("height")] = prop(lit("integer"), lit("Region height in pixels (default 8)."));
+    props[lit("mip")] = prop(lit("integer"), lit("Mip level (default 0)."));
+    props[lit("slice")] = prop(lit("integer"), lit("Array/3D/cubemap slice (default 0)."));
+    props[lit("sample")] = prop(lit("integer"), lit("Sample index for an MSAA texture (default 0)."));
+    tools.append(toolDef(
+        lit("read_texture_region"),
+        lit("Read decoded RGBA pixel values over a rectangular texture region at the current event, "
+            "returned as rows of pixels. width*height must be <= 1024 (each pixel is a separate "
+            "readback). Use pick_pixel for a single pixel."),
+        props, QStringList() << lit("resourceId")));
+  }
+
+  {
+    QJsonObject props;
+    props[lit("resourceId")] = prop(lit("string"), lit("The texture resource id (from "
+                                                       "list_textures)."));
+    props[lit("mip")] = prop(lit("integer"), lit("Mip level (default 0)."));
+    props[lit("slice")] = prop(lit("integer"), lit("Array/3D/cubemap slice (default 0)."));
+    props[lit("sample")] = prop(lit("integer"), lit("Sample index for an MSAA texture (default 0)."));
+    props[lit("minValue")] = prop(lit("number"), lit("Lower end of the histogram range (default: "
+                                                     "auto from the texture min/max)."));
+    props[lit("maxValue")] = prop(lit("number"), lit("Upper end of the histogram range (default: "
+                                                     "auto from the texture min/max)."));
+    props[lit("channels")] = prop(lit("array"), lit("Optional array of up to 4 booleans selecting "
+                                                    "R,G,B,A (default [true,true,true,false])."));
+    tools.append(toolDef(
+        lit("get_texture_histogram"),
+        lit("Compute a value histogram for a texture subresource at the current event: a list of "
+            "bucket counts over the value range (auto-derived from min/max unless minValue/maxValue "
+            "are given), for the selected channels."),
+        props, QStringList() << lit("resourceId")));
+  }
+
+  {
+    QJsonObject props;
+    props[lit("resourceId")] = prop(lit("string"), lit("The texture resource id (from "
+                                                       "list_textures / get_pipeline_state)."));
+    props[lit("x")] = prop(lit("integer"), lit("Pixel x coordinate (top-left origin)."));
+    props[lit("y")] = prop(lit("integer"), lit("Pixel y coordinate (top-left origin)."));
+    props[lit("mip")] = prop(lit("integer"), lit("Mip level (default 0)."));
+    props[lit("slice")] = prop(lit("integer"), lit("Array/3D/cubemap slice (default 0)."));
+    props[lit("sample")] = prop(lit("integer"), lit("Sample index for an MSAA texture (default 0)."));
+    tools.append(toolDef(
+        lit("get_pixel_history"),
+        lit("Get the history of modifications to a single pixel up to the current event: per "
+            "fragment the event id, primitive, pass/fail reasons (depth/stencil/scissor/discard/"
+            "etc.) and the pre/shader-out/post colour, depth and stencil. Requires the replay to "
+            "support pixel history (see get_api_properties.pixelHistory)."),
+        props, QStringList() << lit("resourceId") << lit("x") << lit("y")));
+  }
+
+  {
+    QJsonObject props;
+    props[lit("resourceId")] = prop(lit("string"), lit("The buffer resource id (from list_buffers "
+                                                       "/ get_vertex_input)."));
+    props[lit("format")] = prop(lit("string"), lit("Element format: float, float2..float4, half, "
+                                                   "int, uint, short, ushort, byte, ubyte (with an "
+                                                   "optional 1-4 component suffix)."));
+    props[lit("offset")] = prop(lit("integer"), lit("Byte offset to start decoding from (default 0)."));
+    props[lit("count")] = prop(lit("integer"), lit("Number of elements to decode (default: as many "
+                                                   "as fit, capped at 4096)."));
+    tools.append(toolDef(
+        lit("decode_buffer"),
+        lit("Read a buffer and decode it as an array of typed elements (e.g. float3 vertex "
+            "positions, uint indices). Returns numeric values, not raw hex. Element count is "
+            "capped; reports total buffer size and whether the result was truncated."),
+        props, QStringList() << lit("resourceId") << lit("format")));
+  }
+
+  {
     QJsonObject props = pagingProps(lit("resources"));
     props[lit("type")] = prop(lit("string"), lit("Optional resource type filter (e.g. Texture, "
                                                   "Buffer, Shader), case-insensitive."));
@@ -2883,6 +3543,14 @@ bool MCPServer::callTool(const QString &name, const QJsonObject &args, QJsonObje
     payload = tool_get_texture_minmax(m_Ctx, this, args, isError);
   else if(name == lit("get_constant_buffer_contents"))
     payload = tool_get_constant_buffer_contents(m_Ctx, this, args, isError);
+  else if(name == lit("read_texture_region"))
+    payload = tool_read_texture_region(m_Ctx, this, args, isError);
+  else if(name == lit("get_texture_histogram"))
+    payload = tool_get_texture_histogram(m_Ctx, this, args, isError);
+  else if(name == lit("get_pixel_history"))
+    payload = tool_get_pixel_history(m_Ctx, this, args, isError);
+  else if(name == lit("decode_buffer"))
+    payload = tool_decode_buffer(m_Ctx, this, args, isError);
   else if(name == lit("list_resources"))
     payload = tool_list_resources(m_Ctx, this, args, isError);
   else if(name == lit("list_textures"))
