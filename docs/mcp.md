@@ -60,7 +60,7 @@ good at:
 | Agent transport | **Native MCP** (JSON-RPC over HTTP) | **CLI only** — agent shells out to `rdx.bat` / `bin/rdx`; no MCP transport |
 | What it drives | The **live, already-open** capture in the GUI | Its **own** headless replay session(s) it opens from `.rdc` files |
 | Dependencies | None beyond Qt | Bundles a full Python + `renderdoc.pyd` runtime |
-| Surface area | 44 tools (inspection + data readback + process attach/connect/capture) | ~196 `rd.*` tools (read, write, debug, perf, export, remote) |
+| Surface area | 48 tools (inspection + data readback + shader debugging + process attach/connect/capture) | ~196 `rd.*` tools (read, write, debug, perf, export, remote) |
 | Capture source | The open capture; or inject into a running **local** process to make new captures | `rd.capture.open_file` / `open_replay`, incl. remote/Android |
 | Mutation | Navigation (`set_event`); opt-in process injection + capture trigger | Shader edit/replace, resource rename, capture trigger, etc. |
 | Sessions | Single (the open one) | Multiple isolated daemon contexts, warm resume |
@@ -220,12 +220,13 @@ explicitly instead: set `VK_ADD_LAYER_PATH` to this build's dir (plus the `DISAB
 
 ## Reference for current capabilities
 
-The 37 inspection and data-readback tools are **read-only** except `set_event`, which only changes
-the navigation position (and `diff_pipeline_state`, which navigates internally to sample two events
-then restores the original position). The 7 [process attach & capture](#process-attach--capture)
-tools are the exception: they inject into / connect to and capture from a running process. Resource
-IDs are exchanged as their string form (e.g. `"ResourceId::1234"`) produced by the `list_*` tools
-and accepted back by `get_resource`.
+The 41 inspection, data-readback and shader-debugging tools are **read-only** except `set_event`,
+which only changes the navigation position (and `diff_pipeline_state`, which navigates internally to
+sample two events then restores the original position). The shader-debugging tools run a replay-side
+simulation and reset the replay afterwards, so they do not mutate the capture either. The 7
+[process attach & capture](#process-attach--capture) tools are the exception: they inject into /
+connect to and capture from a running process. Resource IDs are exchanged as their string form (e.g.
+`"ResourceId::1234"`) produced by the `list_*` tools and accepted back by `get_resource`.
 
 ### Capture & frame
 
@@ -278,10 +279,27 @@ and accepted back by `get_resource`.
 | Tool | Arguments | Returns |
 |---|---|---|
 | `get_shader` | `stage` *(required)* | Reflection for the shader bound at a stage: entry point, encoding, input/output counts, constant blocks, read-only/read-write resource bindings, and (compute) thread group dimensions. |
+| `get_shader_source` | `stage` *(required)* | High-level source for the bound shader when the capture embeds debug info: the source file(s) and contents (length-capped), entry point, source encoding/compiler, compile flags, whether it is debuggable (and `debugStatus` if not), `sourceDebugInformation`, and any shader messages this stage emitted at the current event. |
 | `disassemble_shader` | `stage` *(required)*, `target` | Disassembly for the bound shader, plus the list of `availableTargets`. Defaults to the first target; output is length-capped. |
 
 `stage` accepts `vertex`/`vs`, `hull`/`tess_control`/`hs`, `domain`/`tess_eval`/`ds`,
 `geometry`/`gs`, `pixel`/`fragment`/`ps`/`fs`, `compute`/`cs`.
+
+### Shader debugging
+
+These run the bound shader for a single invocation **to completion** on the replay thread and return
+the trace: the input variables, a bounded per-step trace (each step's instruction index and changed
+registers), and the final variable state (which includes the shader outputs). The trace is stateless
+from the client's view — no live debugger is held across calls — and the replay is reset afterwards.
+Bounded by a maximum step count (`stepsTruncated` / `truncated` flag when hit). Requires the
+capture/replay to support shader debugging (see `get_api_properties.shaderDebugging`) and the
+specific shader to be debuggable (see `get_shader_source.debuggable`).
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `debug_vertex` | `vertex` *(required)*, `instance`, `index`, `view` | Debugs the vertex shader for one vertex at the current draw. `index` is the actual vertex-input lookup index (from the index buffer with draw offsets applied); it defaults to `vertex`, so pass it explicitly for indexed draws. |
+| `debug_pixel` | `x` *(required)*, `y` *(required)*, `sample`, `view`, `primitive` | Debugs the pixel/fragment shader for one pixel (top-left origin) at the current draw; the pixel must be covered by the draw. `primitive` disambiguates when several primitives cover the pixel. |
+| `debug_thread` | `group` *(required)*, `thread` *(required)* | Debugs the compute shader for one thread at the current dispatch. `group` and `thread` are 3-element `[x,y,z]` indices. |
 
 ### Data readback
 
@@ -536,10 +554,19 @@ What is still missing here:
 
 ### Shader workflow
 
-- Fetch high-level **source** (not just disassembly), list entry points, extract/save the
-  shader binary, and read shader compile/debug messages. *(cf. `rd.shader.*`)*
-- **Shader debugging** — start a debug trace at a pixel/vertex/thread, step, inspect variables,
-  evaluate expressions. *(cf. `rd.debug.*`)*
+`get_shader_source` now fetches the high-level **source** (file contents, entry point, source
+encoding/compiler, compile flags) and the shader messages a stage emitted, alongside the existing
+`disassemble_shader`. `debug_vertex` / `debug_pixel` / `debug_thread` provide **shader debugging**:
+they run a single vertex/pixel/compute invocation to completion and return the inputs, a bounded
+per-step trace, and the final variable state (including the outputs).
+
+What is still missing here:
+
+- **Interactive debugging** — the debug tools run a trace to completion; there is no incremental
+  stepping, breakpoints, watch/expression evaluation, or source-line stepping held across calls.
+  *(cf. `rd.debug.*`)*
+- **Extract/save the shader binary** to a file (the raw `rawBytes` blob), and source-to-disassembly
+  line mapping. *(cf. `rd.shader.*`)*
 - **Shader edit-and-replace** — the marquee *write* capability: edit a shader and re-replay to
   see the effect. This would be the first genuinely mutating tool and needs a deliberate
   safety/consent model. *(cf. `rd.shader.edit_and_replace` and its `edit_plan` contract)*

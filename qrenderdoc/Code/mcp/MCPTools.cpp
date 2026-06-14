@@ -28,6 +28,7 @@
 // ICaptureContext::Replay().BlockInvoke (for replay-controller queries).
 
 #include <string.h>
+#include <functional>
 #include <QByteArray>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -2595,6 +2596,388 @@ static QJsonObject tool_disassemble_shader(ICaptureContext &ctx, QObject *anchor
   return o;
 }
 
+static QJsonObject tool_get_shader_source(ICaptureContext &ctx, QObject *anchor,
+                                          const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  ShaderStage stage = ShaderStage::Vertex;
+  if(!parseStage(args.value(lit("stage")).toString(), stage))
+  {
+    isError = true;
+    return errorObj(
+        lit("Missing or invalid 'stage' (vertex|hull|domain|geometry|pixel|compute)."));
+  }
+
+  QJsonObject o;
+  bool found = false;
+  GUIInvoke::blockcall(anchor, [&]() {
+    const PipeState &pipe = ctx.CurPipelineState();
+    const ShaderReflection *refl = pipe.GetShaderReflection(stage);
+    if(!refl)
+      return;
+
+    found = true;
+    const ShaderDebugInfo &dbg = refl->debugInfo;
+
+    o[lit("stage")] = ToQStr(stage);
+    o[lit("resourceId")] = resIdStr(refl->resourceId);
+    o[lit("resourceName")] = qs(ctx.GetResourceName(refl->resourceId));
+    o[lit("entryPoint")] = qs(refl->entryPoint);
+    o[lit("encoding")] = ToQStr(refl->encoding);
+    o[lit("debuggable")] = dbg.debuggable;
+    if(!dbg.debuggable && !dbg.debugStatus.empty())
+      o[lit("debugStatus")] = qs(dbg.debugStatus);
+    o[lit("sourceDebugInformation")] = dbg.sourceDebugInformation;
+    if(!dbg.entrySourceName.empty())
+      o[lit("entrySourceName")] = qs(dbg.entrySourceName);
+    if(dbg.encoding != ShaderEncoding::Unknown)
+      o[lit("sourceEncoding")] = ToQStr(dbg.encoding);
+    if(dbg.compiler != KnownShaderTool::Unknown)
+      o[lit("compiler")] = ToQStr(dbg.compiler);
+
+    QJsonArray flags;
+    for(const ShaderCompileFlag &f : dbg.compileFlags.flags)
+    {
+      QJsonObject fo;
+      fo[lit("name")] = qs(f.name);
+      if(!f.value.empty())
+        fo[lit("value")] = qs(f.value);
+      flags.append(fo);
+    }
+    o[lit("compileFlags")] = flags;
+
+    // source files, with a total-size cap (a single MCP text block)
+    o[lit("fileCount")] = dbg.files.count();
+    o[lit("hasSource")] = !dbg.files.empty();
+    const int cap = 200000;
+    int total = 0;
+    bool filesTruncated = false;
+    QJsonArray files;
+    for(const ShaderSourceFile &f : dbg.files)
+    {
+      QJsonObject fo;
+      fo[lit("filename")] = qs(f.filename);
+      QString contents = qs(f.contents);
+      const int remain = cap > total ? cap - total : 0;
+      if(contents.size() > remain)
+      {
+        contents = contents.left(remain);
+        fo[lit("truncated")] = true;
+        filesTruncated = true;
+      }
+      fo[lit("contents")] = contents;
+      total += contents.size();
+      files.append(fo);
+      if(filesTruncated)
+        break;
+    }
+    o[lit("files")] = files;
+    if(filesTruncated)
+      o[lit("truncated")] = true;
+
+    // shader messages (printf / validation) emitted by this stage at the current event
+    QJsonArray msgs;
+    const int msgCap = 500;
+    bool msgsTruncated = false;
+    for(const ShaderMessage &m : pipe.GetShaderMessages())
+    {
+      if(m.stage != stage)
+        continue;
+      if(msgs.size() >= msgCap)
+      {
+        msgsTruncated = true;
+        break;
+      }
+      QJsonObject mo;
+      if(m.disassemblyLine >= 0)
+        mo[lit("disassemblyLine")] = (qint64)m.disassemblyLine;
+      mo[lit("message")] = qs(m.message);
+      msgs.append(mo);
+    }
+    o[lit("shaderMessages")] = msgs;
+    if(msgsTruncated)
+      o[lit("shaderMessagesTruncated")] = true;
+  });
+
+  if(!found)
+  {
+    isError = true;
+    return errorObj(lit("No shader bound at the requested stage for the current event."));
+  }
+  return o;
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////
+// shader debugging
+//
+// Run-to-completion shader debugging: start a trace (DebugVertex / DebugPixel / DebugThread) at the
+// current draw/dispatch, then loop ContinueDebug until the trace ends, collecting the inputs, a
+// bounded step trace and the final variable state. This is stateless from the MCP side - no live
+// debugger is held across tool calls - which matches the serialised, single-shared-replay-controller
+// model. The replay's frame event is reset and the trace freed before returning. Bounded by a max
+// step count to keep both the runtime and the payload in check.
+
+// Serialise one shader-variable change (the post-change value of a debug register/temporary).
+static QJsonObject debugChangeJson(const ShaderVariable &v)
+{
+  QJsonObject o;
+  o[lit("name")] = qs(v.name);
+  o[lit("value")] = shaderVarValueJson(v);
+  return o;
+}
+
+static QJsonObject runShaderDebug(ICaptureContext &ctx, QObject *anchor, ShaderStage stage,
+                                  std::function<ShaderDebugTrace *(IReplayController *)> startDebug,
+                                  bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  // validate the stage / debuggability and gather context on the UI thread
+  uint32_t eid = 0;
+  bool haveRefl = false, apiDebug = false, debuggable = false, sourceDbg = false;
+  QString entry, debugStatus;
+  GUIInvoke::blockcall(anchor, [&]() {
+    eid = ctx.CurEvent();
+    apiDebug = ctx.APIProps().shaderDebugging;
+    const PipeState &pipe = ctx.CurPipelineState();
+    const ShaderReflection *refl = pipe.GetShaderReflection(stage);
+    if(!refl)
+      return;
+    haveRefl = true;
+    entry = qs(refl->entryPoint);
+    debuggable = refl->debugInfo.debuggable;
+    sourceDbg = refl->debugInfo.sourceDebugInformation;
+    debugStatus = qs(refl->debugInfo.debugStatus);
+  });
+
+  if(!haveRefl)
+  {
+    isError = true;
+    return errorObj(QFormatStr("No %1 shader is bound at the current event.").arg(ToQStr(stage)));
+  }
+  if(!apiDebug)
+  {
+    isError = true;
+    return errorObj(lit("Shader debugging is not supported for this capture/replay (see "
+                        "get_api_properties.shaderDebugging)."));
+  }
+  if(!debuggable)
+  {
+    isError = true;
+    return errorObj(lit("This shader cannot be debugged: ") +
+                    (debugStatus.isEmpty() ? lit("unsupported functionality") : debugStatus));
+  }
+
+  const int maxSteps = 4096;       // bound the ContinueDebug loop (runtime + payload)
+  const int emitStepCap = 256;     // emit detailed steps only for the first N
+  const int changesPerStepCap = 64;
+  const int finalStateCap = 256;
+
+  bool started = false;
+  ShaderStage traceStage = stage;
+  QJsonArray inputsArr, stepsArr, finalArr;
+  int stepCount = 0;
+  bool stepsTruncated = false, truncated = false;
+
+  // the debug trace runs on the replay thread
+  ctx.Replay().BlockInvoke([&](IReplayController *r) {
+    ShaderDebugTrace *trace = startDebug(r);
+    if(!trace)
+      return;
+    if(trace->debugger == NULL)
+    {
+      r->FreeTrace(trace);
+      return;
+    }
+    started = true;
+    traceStage = trace->stage;
+
+    int budget = 1024;
+    for(const ShaderVariable &v : trace->inputs)
+    {
+      if(budget <= 0)
+      {
+        truncated = true;
+        break;
+      }
+      budget--;
+      inputsArr.append(shaderVarJson(v, budget));
+    }
+
+    // accumulate the final value of each named variable (last write wins) while collecting steps
+    QMap<QString, ShaderVariable> finalVars;
+
+    rdcarray<ShaderDebugState> states = r->ContinueDebug(trace->debugger);
+    while(!states.empty())
+    {
+      for(const ShaderDebugState &st : states)
+      {
+        const bool emitStep = stepCount < emitStepCap;
+        QJsonArray ch;
+        int cc = 0;
+        for(const ShaderVariableChange &c : st.changes)
+        {
+          if(!c.after.name.empty())
+            finalVars[qs(c.after.name)] = c.after;
+          if(emitStep && cc < changesPerStepCap)
+          {
+            ch.append(debugChangeJson(c.after));
+            cc++;
+          }
+        }
+        if(emitStep)
+        {
+          QJsonObject s;
+          s[lit("step")] = (qint64)st.stepIndex;
+          s[lit("nextInstruction")] = (qint64)st.nextInstruction;
+          s[lit("changes")] = ch;
+          stepsArr.append(s);
+        }
+        else
+        {
+          stepsTruncated = true;
+        }
+        stepCount++;
+      }
+
+      if(stepCount >= maxSteps)
+      {
+        truncated = true;
+        break;
+      }
+      states = r->ContinueDebug(trace->debugger);
+    }
+
+    int fcount = 0;
+    for(auto it = finalVars.begin(); it != finalVars.end(); ++it)
+    {
+      if(fcount >= finalStateCap)
+      {
+        truncated = true;
+        break;
+      }
+      int b = 8;
+      finalArr.append(shaderVarJson(it.value(), b));
+      fcount++;
+    }
+
+    // restore normal replay state for the current event, then free the trace
+    r->SetFrameEvent(eid, true);
+    r->FreeTrace(trace);
+  });
+
+  if(!started)
+  {
+    isError = true;
+    QString msg = lit("Could not produce a shader debug trace at this event");
+    if(!debugStatus.isEmpty())
+      msg += lit(": ") + debugStatus;
+    else
+      msg += lit(
+          " - the selected pixel/vertex/thread may not be covered by this draw/dispatch, or this is "
+          "not the right kind of action for this stage.");
+    return errorObj(msg);
+  }
+
+  QJsonObject o;
+  o[lit("eventId")] = (qint64)eid;
+  o[lit("stage")] = ToQStr(traceStage);
+  o[lit("entryPoint")] = entry;
+  o[lit("sourceDebugInformation")] = sourceDbg;
+  o[lit("inputs")] = inputsArr;
+  o[lit("stepCount")] = stepCount;
+  if(stepsTruncated)
+    o[lit("stepsTruncated")] = true;
+  o[lit("steps")] = stepsArr;
+  o[lit("finalState")] = finalArr;
+  if(truncated)
+    o[lit("truncated")] = true;
+  return o;
+}
+
+static QJsonObject tool_debug_vertex(ICaptureContext &ctx, QObject *anchor, const QJsonObject &args,
+                                     bool &isError)
+{
+  if(!args.contains(lit("vertex")))
+  {
+    isError = true;
+    return errorObj(lit("Missing required argument 'vertex' (0-based vertex index within the draw)."));
+  }
+
+  const uint32_t vertid = (uint32_t)args.value(lit("vertex")).toDouble();
+  const uint32_t instid = (uint32_t)args.value(lit("instance")).toInt(0);
+  // 'index' is the actual value used to look up vertex inputs (from the index buffer for indexed
+  // draws, with draw offsets applied). For non-indexed draws it equals the vertex id; callers
+  // debugging an indexed draw should pass the fetched index explicitly.
+  const uint32_t index =
+      args.contains(lit("index")) ? (uint32_t)args.value(lit("index")).toDouble() : vertid;
+  const uint32_t view = (uint32_t)args.value(lit("view")).toInt(0);
+
+  return runShaderDebug(ctx, anchor, ShaderStage::Vertex,
+                        [vertid, instid, index, view](IReplayController *r) {
+                          return r->DebugVertex(vertid, instid, index, view);
+                        },
+                        isError);
+}
+
+static QJsonObject tool_debug_pixel(ICaptureContext &ctx, QObject *anchor, const QJsonObject &args,
+                                    bool &isError)
+{
+  if(!args.contains(lit("x")) || !args.contains(lit("y")))
+  {
+    isError = true;
+    return errorObj(lit("Missing required arguments 'x' and 'y' (pixel coordinates, top-left "
+                        "origin)."));
+  }
+
+  const uint32_t x = (uint32_t)args.value(lit("x")).toDouble();
+  const uint32_t y = (uint32_t)args.value(lit("y")).toDouble();
+
+  DebugPixelInputs inputs;
+  inputs.sample = (uint32_t)args.value(lit("sample")).toInt(0);
+  inputs.view = (uint32_t)args.value(lit("view")).toInt(0);
+  // leave primitive as NoPreference (~0U) unless the caller disambiguates
+  if(args.contains(lit("primitive")))
+    inputs.primitive = (uint32_t)args.value(lit("primitive")).toDouble();
+
+  return runShaderDebug(ctx, anchor, ShaderStage::Pixel,
+                        [x, y, inputs](IReplayController *r) { return r->DebugPixel(x, y, inputs); },
+                        isError);
+}
+
+static QJsonObject tool_debug_thread(ICaptureContext &ctx, QObject *anchor, const QJsonObject &args,
+                                     bool &isError)
+{
+  rdcfixedarray<uint32_t, 3> group;
+  group[0] = group[1] = group[2] = 0;
+  rdcfixedarray<uint32_t, 3> thread;
+  thread[0] = thread[1] = thread[2] = 0;
+
+  const QJsonArray ga = args.value(lit("group")).toArray();
+  const QJsonArray ta = args.value(lit("thread")).toArray();
+  for(int i = 0; i < 3 && i < ga.size(); i++)
+    group[i] = (uint32_t)ga[i].toDouble();
+  for(int i = 0; i < 3 && i < ta.size(); i++)
+    thread[i] = (uint32_t)ta[i].toDouble();
+
+  return runShaderDebug(ctx, anchor, ShaderStage::Compute,
+                        [group, thread](IReplayController *r) {
+                          return r->DebugThread(group, thread);
+                        },
+                        isError);
+}
+
 static QJsonObject tool_get_debug_messages(ICaptureContext &ctx, QObject *anchor,
                                            const QJsonObject &args, bool &isError)
 {
@@ -3971,6 +4354,71 @@ QJsonArray MCPServer::toolDefinitions()
                          props, QStringList() << lit("stage")));
   }
 
+  {
+    QJsonObject props;
+    props[lit("stage")] = prop(lit("string"), lit("Shader stage: vertex, hull, domain, geometry, "
+                                                  "pixel, or compute."));
+    tools.append(toolDef(
+        lit("get_shader_source"),
+        lit("Get the high-level source for the shader bound at a stage at the current event (when "
+            "the capture embeds debug info): the source file(s) and contents, entry point, source "
+            "encoding/compiler, compile flags, whether the shader is debuggable (and why not), and "
+            "any shader messages (printf/validation) emitted by this stage. Source is length-capped. "
+            "Use disassemble_shader for the low-level disassembly."),
+        props, QStringList() << lit("stage")));
+  }
+
+  // shader debugging (run-to-completion trace)
+
+  {
+    QJsonObject props;
+    props[lit("vertex")] = prop(lit("integer"), lit("0-based vertex index within the draw."));
+    props[lit("instance")] = prop(lit("integer"), lit("Instance index (default 0)."));
+    props[lit("index")] = prop(lit("integer"), lit("The actual index used to look up vertex inputs "
+                                                   "(from the index buffer, with draw offsets "
+                                                   "applied). Defaults to 'vertex'; pass explicitly "
+                                                   "for indexed draws."));
+    props[lit("view")] = prop(lit("integer"), lit("Multiview viewport index (default 0)."));
+    tools.append(toolDef(
+        lit("debug_vertex"),
+        lit("Debug the vertex shader for one vertex at the current draw, running the trace to "
+            "completion. Returns the input variables, a bounded per-step trace (instruction index "
+            "and changed registers) and the final variable state (which includes the shader "
+            "outputs). Requires the capture/replay to support shader debugging."),
+        props, QStringList() << lit("vertex")));
+  }
+
+  {
+    QJsonObject props;
+    props[lit("x")] = prop(lit("integer"), lit("Pixel x coordinate (top-left origin)."));
+    props[lit("y")] = prop(lit("integer"), lit("Pixel y coordinate (top-left origin)."));
+    props[lit("sample")] = prop(lit("integer"), lit("MSAA sample index (default 0)."));
+    props[lit("view")] = prop(lit("integer"), lit("Layered/multiview view index (default 0)."));
+    props[lit("primitive")] = prop(lit("integer"), lit("Disambiguate which primitive's fragment to "
+                                                       "debug if several cover the pixel (default: "
+                                                       "any)."));
+    tools.append(toolDef(
+        lit("debug_pixel"),
+        lit("Debug the pixel/fragment shader for one pixel at the current draw, running the trace "
+            "to completion. Returns the input variables, a bounded per-step trace and the final "
+            "variable state (which includes the output colour). The pixel must be covered by the "
+            "draw. Requires the capture/replay to support shader debugging."),
+        props, QStringList() << lit("x") << lit("y")));
+  }
+
+  {
+    QJsonObject props;
+    props[lit("group")] = prop(lit("array"), lit("3-element [x,y,z] workgroup index."));
+    props[lit("thread")] = prop(lit("array"), lit("3-element [x,y,z] thread index within the "
+                                                  "workgroup."));
+    tools.append(toolDef(
+        lit("debug_thread"),
+        lit("Debug the compute shader for one thread at the current dispatch, running the trace to "
+            "completion. Returns the input variables (thread/group ids), a bounded per-step trace "
+            "and the final variable state. Requires the capture/replay to support shader debugging."),
+        props, QStringList() << lit("group") << lit("thread")));
+  }
+
   tools.append(toolDef(lit("get_debug_messages"),
                        lit("List validation/debug messages recorded in the loaded capture."),
                        pagingProps(lit("messages"))));
@@ -4129,6 +4577,14 @@ bool MCPServer::callTool(const QString &name, const QJsonObject &args, QJsonObje
     payload = tool_get_shader(m_Ctx, this, args, isError);
   else if(name == lit("disassemble_shader"))
     payload = tool_disassemble_shader(m_Ctx, this, args, isError);
+  else if(name == lit("get_shader_source"))
+    payload = tool_get_shader_source(m_Ctx, this, args, isError);
+  else if(name == lit("debug_vertex"))
+    payload = tool_debug_vertex(m_Ctx, this, args, isError);
+  else if(name == lit("debug_pixel"))
+    payload = tool_debug_pixel(m_Ctx, this, args, isError);
+  else if(name == lit("debug_thread"))
+    payload = tool_debug_thread(m_Ctx, this, args, isError);
   else if(name == lit("get_debug_messages"))
     payload = tool_get_debug_messages(m_Ctx, this, args, isError);
   else if(name == lit("list_processes"))

@@ -55,7 +55,8 @@ Read-only inspection of the open capture:
 `get_viewports_scissors`, `get_rasterizer_state`, `get_blend_state`, `get_depth_stencil_state`,
 `get_resource_bindings`, `get_constant_buffers`, `get_multisample_state`, `get_resource_states`,
 `get_push_constants`, `get_root_signature`, `list_resources`, `list_textures`, `list_buffers`,
-`get_resource`, `get_shader`, `disassemble_shader`, `get_debug_messages`.
+`get_resource`, `get_shader`, `get_shader_source`, `disassemble_shader`, `debug_vertex`,
+`debug_pixel`, `debug_thread`, `get_debug_messages`.
 
 Richer event/action queries dig deeper into the action tree than `get_action_tree`:
 `get_event_details` (a single event's full `ActionDescription` — flags, parent/prev/next, marker
@@ -81,6 +82,14 @@ hex), `decode_buffer` (typed element arrays — `float3` positions, `uint` indic
 `get_texture_histogram`, `get_pixel_history` (per-fragment modification history of a pixel) and
 `get_constant_buffer_contents` (the live, decoded constant-block variable tree — also push
 constants / root constants / uniforms).
+
+Shader workflow: `get_shader_source` returns the high-level source (when the capture embeds debug
+info) plus entry point, compile flags, debuggability and per-stage shader messages. `debug_vertex`,
+`debug_pixel` and `debug_thread` run a single shader invocation **to completion** on the replay
+thread (start a trace via `DebugVertex`/`DebugPixel`/`DebugThread`, loop `ContinueDebug` until it
+ends, reset the frame event and `FreeTrace`), returning the inputs, a bounded per-step trace and the
+final variable state (which includes the outputs). They are stateless from the client's view (no
+live debugger held across calls) and bounded by a maximum step count.
 
 Process attach / connect / capture (capture side): `list_processes`, `attach_to_process`,
 `list_targets`, `connect_to_target`, `get_attach_status`, `trigger_capture`, `detach_process`.
