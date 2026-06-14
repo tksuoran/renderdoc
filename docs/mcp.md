@@ -514,9 +514,8 @@ What is still missing here:
   predicated rendering, render-pass/subpass structure). For these the specific D3D/Vulkan/GL
   pipeline state is the source. *(cf. the ~30 `rd.pipeline.*` tools)*
 - The actual **contents** behind these bindings (constant-buffer values, push-constant values,
-  buffer/texture data) — that is the separate
-  [Data readback](#data-readback-highest-value-currently-absent) item, not part of this metadata
-  surface.
+  buffer/texture data) — that is the separate [Data readback](#data-readback) item, not part of
+  this metadata surface.
 
 ### Richer event/action queries
 
