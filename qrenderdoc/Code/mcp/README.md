@@ -98,6 +98,11 @@ ends, reset the frame event and `FreeTrace`), returning the inputs, a bounded pe
 final variable state (which includes the outputs). They are stateless from the client's view (no
 live debugger held across calls) and bounded by a maximum step count.
 
+Performance counters: `list_counters` enumerates the GPU counters the replay backend exposes (id,
+name, category, unit, result type); `sample_counters` runs one `FetchCounters` pass and returns
+per-event values (defaulting to GPU duration), sorted most-expensive-first - the direct way to find
+the slowest draws/dispatches. Results are capped and bounded by an optional event-id range.
+
 Process attach / connect / capture (capture side): `list_processes`, `attach_to_process`,
 `list_targets`, `connect_to_target`, `get_attach_status`, `trigger_capture`, `detach_process`.
 `attach_to_process` injects RenderDoc into a PID (gated behind the `AllowProcessInject` config

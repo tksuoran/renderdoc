@@ -60,7 +60,7 @@ good at:
 | Agent transport | **Native MCP** (JSON-RPC over HTTP) | **CLI only** — agent shells out to `rdx.bat` / `bin/rdx`; no MCP transport |
 | What it drives | The **live, already-open** capture in the GUI | Its **own** headless replay session(s) it opens from `.rdc` files |
 | Dependencies | None beyond Qt | Bundles a full Python + `renderdoc.pyd` runtime |
-| Surface area | 54 tools (inspection + data readback + shader debugging + process attach/connect/capture) | 196 `rd.*` tools (read, write, debug, perf, export, remote) |
+| Surface area | 56 tools (inspection + data readback + perf counters + shader debugging + process attach/connect/capture) | 196 `rd.*` tools (read, write, debug, perf, export, remote) |
 | Capture source | The open capture; or inject into a running **local** process to make new captures | `rd.capture.open_file` / `open_replay`, incl. remote/Android |
 | Mutation | Navigation (`set_event`); opt-in process injection + capture trigger | Shader edit/replace, resource rename, capture trigger, etc. |
 | Sessions | Single (the open one) | Multiple isolated daemon contexts, warm resume |
@@ -74,7 +74,7 @@ against what `rdx-tools` demonstrates is possible through the same underlying Re
 #### Surface area, area by area
 
 The summary above is the high-level shape; the breakdown below is concrete. This fork's column is
-its exact current tool set (54 tools); the `rdx-tools` column is characterised at the `rd.*`
+its exact current tool set (56 tools); the `rdx-tools` column is characterised at the `rd.*`
 *namespace* level, because it wraps the RenderDoc Python API broadly rather than publishing a
 per-tool list (see the note at the end).
 
@@ -87,7 +87,7 @@ per-tool list (see the note at the end).
 | Shaders (reflection / source) | `get_shader`, `get_shader_source`, `disassemble_shader` | `rd.shader.*` — also raw-binary extract and **edit-and-replace** (write) |
 | Shader debugging | `debug_vertex`, `debug_pixel`, `debug_thread` — run a trace to completion | `rd.debug.*` — interactive stepping, breakpoints, watches, expression evaluation |
 | Data readback | `get_buffer_data`, `decode_buffer`, `decode_structured_buffer`, `search_buffer`, `pick_pixel`, `read_texture_region`, `get_texture_data`, `get_texture_minmax`, `get_texture_histogram`, `get_texture_stats`, `get_pixel_history`, `get_constant_buffer_contents`, `get_postvs_data`, `get_postvs_outputs` | `rd.texture.*` / `rd.buffer.*` / `rd.mesh.*` — broadly comparable now (raw + structured buffer reads, pattern search, full-subresource texture reads, min/max/histogram, per-channel summary stats via `get_texture_stats`, and the full per-vertex post-VS/GS **output** mesh with all varyings via `get_postvs_outputs`). Still ahead on: saving / thumbnailing a subresource to an image, debug overlays, and the assembled VS-**input** mesh (decoding bound vertex buffers through the input layout) |
-| Performance | — *(none yet)* | `rd.perf.*` — GPU performance counters, per-event timing, pipeline statistics |
+| Performance | `list_counters`, `sample_counters` — enumerate GPU counters and sample them per-event (durations, primitives, invocations, samples); slowest-draw ranking | `rd.perf.*` (6) — GPU performance counters, per-event timing, pipeline statistics; fuller selection / time-unit handling |
 | Export / artifacts | — *(none yet)* | `rd.export.*` / `rd.util.*` — save textures / buffers / meshes to files, JSON / report export |
 | Diagnostics / macros | `get_debug_messages` (raw validation log) | `rd.diag.check_*` / `rd.macro.*` — opinionated multi-step analyses ("summarize frame", "why is this pixel this colour") |
 | Capture creation | `list_processes`, `attach_to_process`, `list_targets`, `connect_to_target`, `get_attach_status`, `trigger_capture`, `detach_process` — local inject **or** connect | `rd.capture.*` / `rd.remote.*` — launch-and-capture (`ExecuteAndInject`) plus remote-server / Android capture management |
@@ -112,9 +112,9 @@ per-tool list (see the note at the end).
 
 **Where `rdx-tools` is stronger**
 
-- **Raw breadth.** 196 tools vs 54 — fuller pipeline corners, the assembled VS-input mesh, texture
-  save / thumbnail / overlays, GPU performance counters, export/report tooling, and `macro` / `diag`
-  analyses, most of which this fork still lacks.
+- **Raw breadth.** 196 tools vs 56 — fuller pipeline corners, the assembled VS-input mesh, texture
+  save / thumbnail / overlays, export/report tooling, and `macro` / `diag` analyses, most of which
+  this fork still lacks.
 - **Mutation.** Shader **edit-and-replace** and resource rename; this fork is read-only apart from
   navigation, by design.
 - **Interactive shader debugging.** Step / breakpoint / watch / expression evaluation, versus this
@@ -279,7 +279,7 @@ explicitly instead: set `VK_ADD_LAYER_PATH` to this build's dir (plus the `DISAB
 
 ## Reference for current capabilities
 
-The 47 inspection, data-readback and shader-debugging tools are **read-only** except `set_event`,
+The 49 inspection, data-readback, performance-counter and shader-debugging tools are **read-only** except `set_event`,
 which only changes the navigation position (and `diff_pipeline_state`, which navigates internally to
 sample two events then restores the original position). The shader-debugging tools run a replay-side
 simulation and reset the replay afterwards, so they do not mutate the capture either. The 7
@@ -387,6 +387,13 @@ run on the replay thread.
 | Tool | Arguments | Returns |
 |---|---|---|
 | `get_debug_messages` | `offset`, `limit` | API validation/debug messages in the capture: event ID, category, severity, source, message ID, description. |
+
+### Performance counters
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `list_counters` | *(none)* | The GPU performance counters available for this capture/replay — each with id, name, category, description, unit and result type. Empty (with a note) if the replay backend exposes none. |
+| `sample_counters` | `counters`, `sort`, `minEventId`, `maxEventId`, `limit` | Sample GPU counters across the frame's events in one `FetchCounters` pass. `counters` is an array of ids and/or names (defaults to GPU duration). Rows are `{eventId, values:{counterName:value}}`, sorted by the first counter descending (most-expensive-first) unless `sort:"eventId"` — the direct way to find the slowest draws/dispatches. Row count capped (default 100 / max 2000), bounded with `minEventId`/`maxEventId`; reports `totalEvents` and `truncated`. |
 
 ### Process attach & capture
 
@@ -646,8 +653,10 @@ What is still missing here:
 
 ### Performance
 
-- Enumerate/sample GPU performance counters, per-event durations, frame timing, pipeline
-  statistics. *(cf. `rd.perf.*`)* RenderDoc already exposes these via the replay controller.
+- GPU performance counters are now exposed: `list_counters` enumerates them and `sample_counters`
+  samples them per-event (durations, primitives, shader invocations, samples) with most-expensive-
+  first ranking. Still thin vs `rd.perf.*`: configurable time units for durations, aggregated
+  frame-level pipeline statistics, and counter-set presets. *(cf. `rd.perf.*`)*
 
 ### Export & artifacts
 

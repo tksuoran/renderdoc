@@ -28,6 +28,7 @@
 // ICaptureContext::Replay().BlockInvoke (for replay-controller queries).
 
 #include <string.h>
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <vector>
@@ -3325,6 +3326,277 @@ static QJsonObject tool_get_texture_stats(ICaptureContext &ctx, QObject *anchor,
   return o;
 }
 
+// Human-readable suffix for a counter's unit.
+static QString counterUnitStr(CounterUnit u)
+{
+  switch(u)
+  {
+    case CounterUnit::Absolute: return lit("absolute");
+    case CounterUnit::Seconds: return lit("seconds");
+    case CounterUnit::Percentage: return lit("percent");
+    case CounterUnit::Ratio: return lit("ratio");
+    case CounterUnit::Bytes: return lit("bytes");
+    case CounterUnit::Cycles: return lit("cycles");
+    case CounterUnit::Hertz: return lit("hertz");
+    case CounterUnit::Volt: return lit("volt");
+    case CounterUnit::Celsius: return lit("celsius");
+  }
+  return lit("absolute");
+}
+
+// Extract a counter result value as a typed JSON value, and (out) its magnitude as a double for
+// sorting, interpreting the union per the counter description (mirrors PerformanceCounterViewer).
+static QJsonValue counterValueJson(const CounterDescription &d, const CounterValue &v,
+                                   double &asDouble)
+{
+  if(d.resultType == CompType::UInt)
+  {
+    if(d.resultByteWidth == 8)
+    {
+      asDouble = (double)v.u64;
+      return (qint64)v.u64;
+    }
+    asDouble = (double)v.u32;
+    return (qint64)v.u32;
+  }
+  if(d.resultByteWidth == 8)
+  {
+    asDouble = v.d;
+    return v.d;
+  }
+  asDouble = (double)v.f;
+  return (double)v.f;
+}
+
+static QJsonObject tool_list_counters(ICaptureContext &ctx, QObject *anchor, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  QJsonObject o;
+  ctx.Replay().BlockInvoke([&](IReplayController *r) {
+    const rdcarray<GPUCounter> counters = r->EnumerateCounters();
+
+    QJsonArray arr;
+    for(const GPUCounter c : counters)
+    {
+      const CounterDescription d = r->DescribeCounter(c);
+      QJsonObject co;
+      co[lit("id")] = (qint64)(uint32_t)c;
+      co[lit("name")] = qs(d.name);
+      if(!d.category.empty())
+        co[lit("category")] = qs(d.category);
+      if(!d.description.empty())
+        co[lit("description")] = qs(d.description);
+      co[lit("unit")] = counterUnitStr(d.unit);
+      co[lit("resultType")] = ToQStr(d.resultType);
+      co[lit("resultByteWidth")] = (qint64)d.resultByteWidth;
+      arr.append(co);
+    }
+
+    o[lit("count")] = arr.size();
+    o[lit("counters")] = arr;
+    if(arr.isEmpty())
+      o[lit("note")] = lit("No GPU performance counters are available for this capture/replay.");
+  });
+
+  return o;
+}
+
+static QJsonObject tool_sample_counters(ICaptureContext &ctx, QObject *anchor,
+                                        const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  // requested counters: integers (counter ids) and/or strings (case-insensitive counter names).
+  // defaults to GPU duration per event, the most common request.
+  QStringList wantNames;
+  QList<int> wantIds;
+  const QJsonValue cv = args.value(lit("counters"));
+  if(cv.isArray())
+  {
+    for(const QJsonValue &e : cv.toArray())
+    {
+      if(e.isDouble())
+        wantIds.append((int)e.toDouble());
+      else if(e.isString())
+        wantNames.append(e.toString().trimmed().toLower());
+    }
+  }
+  const bool defaultDuration = (wantIds.isEmpty() && wantNames.isEmpty());
+  if(defaultDuration)
+    wantIds.append((int)GPUCounter::EventGPUDuration);
+
+  int minEid = args.value(lit("minEventId")).toInt(-1);
+  int maxEid = args.value(lit("maxEventId")).toInt(-1);
+  const QString sortMode = args.value(lit("sort")).toString().toLower();
+  const bool sortByEvent = (sortMode == lit("eventid") || sortMode == lit("event"));
+
+  int limit = args.value(lit("limit")).toInt(100);
+  if(limit < 1)
+    limit = 1;
+  if(limit > 2000)
+    limit = 2000;
+
+  QJsonObject o;
+  QString resolveErr;
+  ctx.Replay().BlockInvoke([&](IReplayController *r) {
+    const rdcarray<GPUCounter> available = r->EnumerateCounters();
+    if(available.isEmpty())
+    {
+      o[lit("note")] = lit("No GPU performance counters are available for this capture/replay.");
+      o[lit("counters")] = QJsonArray();
+      o[lit("returned")] = 0;
+      o[lit("rows")] = QJsonArray();
+      return;
+    }
+
+    // build a name/id lookup over the available counters
+    QMap<QString, GPUCounter> byName;
+    QMap<int, GPUCounter> byId;
+    QMap<int, CounterDescription> descById;
+    for(const GPUCounter c : available)
+    {
+      const CounterDescription d = r->DescribeCounter(c);
+      byName[qs(d.name).toLower()] = c;
+      byId[(int)(uint32_t)c] = c;
+      descById[(int)(uint32_t)c] = d;
+    }
+
+    // resolve the request into a concrete, de-duplicated counter list (preserving order)
+    rdcarray<GPUCounter> resolved;
+    QList<int> seen;
+    auto addCounter = [&](GPUCounter c) {
+      const int key = (int)(uint32_t)c;
+      if(!seen.contains(key))
+      {
+        seen.append(key);
+        resolved.push_back(c);
+      }
+    };
+    for(int id : wantIds)
+    {
+      if(byId.contains(id))
+        addCounter(byId[id]);
+      else
+        resolveErr += QFormatStr("Counter id %1 is not available. ").arg(id);
+    }
+    for(const QString &nm : wantNames)
+    {
+      if(byName.contains(nm))
+        addCounter(byName[nm]);
+      else
+        resolveErr += QFormatStr("Counter name '%1' is not available. ").arg(nm);
+    }
+
+    if(resolved.isEmpty())
+      return;
+
+    const rdcarray<CounterResult> results = r->FetchCounters(resolved);
+
+    // primary counter (first resolved) used for value-sorting and as the magnitude key
+    const GPUCounter primary = resolved[0];
+
+    // group results by eventId into rows
+    QMap<uint32_t, QMap<int, CounterValue>> rowsByEid;
+    for(const CounterResult &res : results)
+    {
+      if(minEid >= 0 && (int)res.eventId < minEid)
+        continue;
+      if(maxEid >= 0 && (int)res.eventId > maxEid)
+        continue;
+      rowsByEid[res.eventId][(int)(uint32_t)res.counter] = res.value;
+    }
+
+    // describe the requested counters in the output
+    QJsonArray countersJson;
+    for(const GPUCounter c : resolved)
+    {
+      const CounterDescription &d = descById[(int)(uint32_t)c];
+      QJsonObject co;
+      co[lit("id")] = (qint64)(uint32_t)c;
+      co[lit("name")] = qs(d.name);
+      co[lit("unit")] = counterUnitStr(d.unit);
+      co[lit("resultType")] = ToQStr(d.resultType);
+      countersJson.append(co);
+    }
+    o[lit("counters")] = countersJson;
+
+    // flatten rows, computing the primary magnitude for sorting
+    struct Row
+    {
+      uint32_t eid;
+      double primaryVal;
+      QJsonObject obj;
+    };
+    std::vector<Row> rows;
+    rows.reserve(rowsByEid.size());
+    for(auto it = rowsByEid.begin(); it != rowsByEid.end(); ++it)
+    {
+      QJsonObject ro;
+      ro[lit("eventId")] = (qint64)it.key();
+      QJsonObject vals;
+      double primaryVal = 0.0;
+      for(const GPUCounter c : resolved)
+      {
+        const int key = (int)(uint32_t)c;
+        if(!it.value().contains(key))
+          continue;
+        const CounterDescription &d = descById[key];
+        double mag = 0.0;
+        vals[qs(d.name)] = counterValueJson(d, it.value()[key], mag);
+        if(c == primary)
+          primaryVal = mag;
+      }
+      ro[lit("values")] = vals;
+      Row row;
+      row.eid = it.key();
+      row.primaryVal = primaryVal;
+      row.obj = ro;
+      rows.push_back(row);
+    }
+
+    if(sortByEvent)
+      std::sort(rows.begin(), rows.end(),
+                [](const Row &a, const Row &b) { return a.eid < b.eid; });
+    else
+      std::sort(rows.begin(), rows.end(),
+                [](const Row &a, const Row &b) { return a.primaryVal > b.primaryVal; });
+
+    const int totalRows = (int)rows.size();
+    QJsonArray rowsJson;
+    for(int i = 0; i < totalRows && i < limit; i++)
+      rowsJson.append(rows[(size_t)i].obj);
+
+    o[lit("primaryCounter")] = qs(descById[(int)(uint32_t)primary].name);
+    o[lit("sortedBy")] = sortByEvent ? lit("eventId") : lit("primaryCounterValue desc");
+    o[lit("totalEvents")] = totalRows;
+    o[lit("returned")] = rowsJson.size();
+    o[lit("truncated")] = (totalRows > limit);
+    o[lit("rows")] = rowsJson;
+  });
+
+  if(!resolveErr.isEmpty() && !o.contains(lit("rows")))
+  {
+    isError = true;
+    return errorObj(resolveErr.trimmed() +
+                    lit(" Use list_counters to see available counter ids/names."));
+  }
+  if(!resolveErr.isEmpty())
+    o[lit("warning")] = resolveErr.trimmed();
+
+  return o;
+}
+
 // Parse a hex byte string (optionally "0x"-prefixed / whitespace-separated) into raw bytes.
 static bool parseHexBytes(const QString &in, QByteArray &out)
 {
@@ -5839,6 +6111,39 @@ QJsonArray MCPServer::toolDefinitions()
         props, QStringList() << lit("resourceId")));
   }
 
+  tools.append(toolDef(
+      lit("list_counters"),
+      lit("List the GPU performance counters available for this capture/replay (e.g. GPU duration, "
+          "primitives, shader invocations, samples). Returns each counter's id, name, category, "
+          "description, unit and result type. Use the ids/names with sample_counters. Returns an "
+          "empty list with a note if the replay backend exposes no counters."),
+      QJsonObject()));
+
+  {
+    QJsonObject props;
+    props[lit("counters")] = prop(lit("array"), lit("Counters to sample: an array of counter ids "
+                                                    "(integers) and/or names (strings, "
+                                                    "case-insensitive) from list_counters. Defaults "
+                                                    "to GPU duration per event."));
+    props[lit("sort")] = prop(lit("string"), lit("'value' (default: descending by the first "
+                                                 "counter, i.e. most expensive first) or 'eventId' "
+                                                 "(ascending)."));
+    props[lit("minEventId")] = prop(lit("integer"), lit("Only include events with id >= this "
+                                                        "(optional)."));
+    props[lit("maxEventId")] = prop(lit("integer"), lit("Only include events with id <= this "
+                                                        "(optional)."));
+    props[lit("limit")] = prop(lit("integer"), lit("Max rows to return (default 100, max 2000)."));
+    tools.append(toolDef(
+        lit("sample_counters"),
+        lit("Sample GPU performance counters across the frame's events (one FetchCounters pass on "
+            "the replay thread) and return per-event values. By default returns GPU duration per "
+            "event sorted most-expensive-first - the direct way to find the slowest draws/"
+            "dispatches. Pass 'counters' to sample others (e.g. primitives, invocations). Rows are "
+            "{eventId, values:{counterName:value}}; result count is capped (reports totalEvents and "
+            "truncated). Bound the work with minEventId/maxEventId."),
+        props));
+  }
+
   {
     QJsonObject props;
     props[lit("resourceId")] = prop(lit("string"), lit("The buffer resource id (from list_buffers)."));
@@ -6149,6 +6454,10 @@ bool MCPServer::callTool(const QString &name, const QJsonObject &args, QJsonObje
     payload = tool_get_texture_data(m_Ctx, this, args, isError);
   else if(name == lit("get_texture_stats"))
     payload = tool_get_texture_stats(m_Ctx, this, args, isError);
+  else if(name == lit("list_counters"))
+    payload = tool_list_counters(m_Ctx, this, isError);
+  else if(name == lit("sample_counters"))
+    payload = tool_sample_counters(m_Ctx, this, args, isError);
   else if(name == lit("search_buffer"))
     payload = tool_search_buffer(m_Ctx, this, args, isError);
   else if(name == lit("decode_structured_buffer"))
