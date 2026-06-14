@@ -122,13 +122,22 @@ time.
 
 ### Attaching to a running process
 
-Besides inspecting an open capture, the agent can inject RenderDoc into a running application and
-capture frames from it. This is the capture-side counterpart to the inspection tools and is
-**gated separately**:
+Besides inspecting an open capture, the agent can **inject** RenderDoc into a running application
+that does not already have it, and capture frames from it. Injection is the only capability gated
+behind a setting:
 
-1. Enable **Core → "Allow process injection"** in RenderDoc settings (`AllowProcessInject`).
-   `attach_to_process` refuses with an error until this is on. This is the same setting that
-   governs the **Inject into Process** dialog, so the MCP path never bypasses the user's choice.
+1. **`AllowProcessInject` must be enabled** — it is **off by default**. Only `attach_to_process`
+   checks it (it refuses with an error until the setting is on); every other tool, including
+   `connect_to_target`, ignores it. It's the same flag that governs RenderDoc's **Inject into
+   Process** dialog, so the MCP path never injects when you've disabled injection in the UI. The
+   flag is *policy*, not a technical requirement — injecting hooks another running process, so it
+   is gated on purpose. Enable it via **Settings → Core → "Allow process injection"** or by setting
+   `AllowProcessInject` in `UI.config`; it is read at `attach_to_process` time, so no restart is
+   needed.
+
+   **Leave it off unless you specifically need to inject into an app that has no RenderDoc yet.**
+   For an app that is already RenderDoc-enabled, prefer `connect_to_target` (below), which requires
+   no setting and avoids the double-RenderDoc conflict entirely.
 2. `list_processes` — enumerate running processes (pid / name / window title / command line).
 3. `attach_to_process` with a `pid` — injects RenderDoc and opens a control connection. Only one
    process can be attached at a time.
