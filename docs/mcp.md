@@ -60,7 +60,7 @@ good at:
 | Agent transport | **Native MCP** (JSON-RPC over HTTP) | **CLI only** — agent shells out to `rdx.bat` / `bin/rdx`; no MCP transport |
 | What it drives | The **live, already-open** capture in the GUI | Its **own** headless replay session(s) it opens from `.rdc` files |
 | Dependencies | None beyond Qt | Bundles a full Python + `renderdoc.pyd` runtime |
-| Surface area | 56 tools (inspection + data readback + perf counters + shader debugging + process attach/connect/capture) | 196 `rd.*` tools (read, write, debug, perf, export, remote) |
+| Surface area | 57 tools (inspection + data readback + perf counters + shader debugging + texture export + process attach/connect/capture) | 196 `rd.*` tools (read, write, debug, perf, export, remote) |
 | Capture source | The open capture; or inject into a running **local** process to make new captures | `rd.capture.open_file` / `open_replay`, incl. remote/Android |
 | Mutation | Navigation (`set_event`); opt-in process injection + capture trigger | Shader edit/replace, resource rename, capture trigger, etc. |
 | Sessions | Single (the open one) | Multiple isolated daemon contexts, warm resume |
@@ -74,7 +74,7 @@ against what `rdx-tools` demonstrates is possible through the same underlying Re
 #### Surface area, area by area
 
 The summary above is the high-level shape; the breakdown below is concrete. This fork's column is
-its exact current tool set (56 tools); the `rdx-tools` column is characterised at the `rd.*`
+its exact current tool set (57 tools); the `rdx-tools` column is characterised at the `rd.*`
 *namespace* level, because it wraps the RenderDoc Python API broadly rather than publishing a
 per-tool list (see the note at the end).
 
@@ -86,9 +86,9 @@ per-tool list (see the note at the end).
 | Resources | `list_resources`, `list_textures`, `list_buffers`, `get_resource` | `rd.resource.*` — comparable enumeration, plus resource **rename** (write) |
 | Shaders (reflection / source) | `get_shader`, `get_shader_source`, `disassemble_shader` | `rd.shader.*` — also raw-binary extract and **edit-and-replace** (write) |
 | Shader debugging | `debug_vertex`, `debug_pixel`, `debug_thread` — run a trace to completion | `rd.debug.*` — interactive stepping, breakpoints, watches, expression evaluation |
-| Data readback | `get_buffer_data`, `decode_buffer`, `decode_structured_buffer`, `search_buffer`, `pick_pixel`, `read_texture_region`, `get_texture_data`, `get_texture_minmax`, `get_texture_histogram`, `get_texture_stats`, `get_pixel_history`, `get_constant_buffer_contents`, `get_postvs_data`, `get_postvs_outputs` | `rd.texture.*` / `rd.buffer.*` / `rd.mesh.*` — broadly comparable now (raw + structured buffer reads, pattern search, full-subresource texture reads, min/max/histogram, per-channel summary stats via `get_texture_stats`, and the full per-vertex post-VS/GS **output** mesh with all varyings via `get_postvs_outputs`). Still ahead on: saving / thumbnailing a subresource to an image, debug overlays, and the assembled VS-**input** mesh (decoding bound vertex buffers through the input layout) |
+| Data readback | `get_buffer_data`, `decode_buffer`, `decode_structured_buffer`, `search_buffer`, `pick_pixel`, `read_texture_region`, `get_texture_data`, `get_texture_minmax`, `get_texture_histogram`, `get_texture_stats`, `get_pixel_history`, `get_constant_buffer_contents`, `get_postvs_data`, `get_postvs_outputs` | `rd.texture.*` / `rd.buffer.*` / `rd.mesh.*` — broadly comparable now (raw + structured buffer reads, pattern search, full-subresource texture reads, min/max/histogram, per-channel summary stats via `get_texture_stats`, and the full per-vertex post-VS/GS **output** mesh with all varyings via `get_postvs_outputs`). Saving a subresource to an image file is now also covered (`save_texture`, see the Export row). Still ahead on: debug overlays, and the assembled VS-**input** mesh (decoding bound vertex buffers through the input layout) |
 | Performance | `list_counters`, `sample_counters` — enumerate GPU counters and sample them per-event (durations, primitives, invocations, samples); slowest-draw ranking | `rd.perf.*` (6) — GPU performance counters, per-event timing, pipeline statistics; fuller selection / time-unit handling |
-| Export / artifacts | — *(none yet)* | `rd.export.*` / `rd.util.*` — save textures / buffers / meshes to files, JSON / report export |
+| Export / artifacts | `save_texture` — save a texture subresource to a PNG / JPG / BMP / TGA / HDR / EXR / DDS **file** on disk (the first file-writing tool) | `rd.export.*` / `rd.util.*` — also buffers / meshes to files, pipeline-state / event-tree JSON, screenshots, and bundled "repro" / Markdown reports |
 | Diagnostics / macros | `get_debug_messages` (raw validation log) | `rd.diag.check_*` / `rd.macro.*` — opinionated multi-step analyses ("summarize frame", "why is this pixel this colour") |
 | Capture creation | `list_processes`, `attach_to_process`, `list_targets`, `connect_to_target`, `get_attach_status`, `trigger_capture`, `detach_process` — local inject **or** connect | `rd.capture.*` / `rd.remote.*` — launch-and-capture (`ExecuteAndInject`) plus remote-server / Android capture management |
 
@@ -112,9 +112,9 @@ per-tool list (see the note at the end).
 
 **Where `rdx-tools` is stronger**
 
-- **Raw breadth.** 196 tools vs 56 — fuller pipeline corners, the assembled VS-input mesh, texture
-  save / thumbnail / overlays, export/report tooling, and `macro` / `diag` analyses, most of which
-  this fork still lacks.
+- **Raw breadth.** 196 tools vs 57 — fuller pipeline corners, the assembled VS-input mesh, texture
+  thumbnail / overlays, buffer/mesh/JSON/report export tooling, and `macro` / `diag` analyses, most
+  of which this fork still lacks (it now saves textures to image files via `save_texture`).
 - **Mutation.** Shader **edit-and-replace** and resource rename; this fork is read-only apart from
   navigation, by design.
 - **Interactive shader debugging.** Step / breakpoint / watch / expression evaluation, versus this
@@ -282,8 +282,10 @@ explicitly instead: set `VK_ADD_LAYER_PATH` to this build's dir (plus the `DISAB
 The 49 inspection, data-readback, performance-counter and shader-debugging tools are **read-only** except `set_event`,
 which only changes the navigation position (and `diff_pipeline_state`, which navigates internally to
 sample two events then restores the original position). The shader-debugging tools run a replay-side
-simulation and reset the replay afterwards, so they do not mutate the capture either. The 7
-[process attach & capture](#process-attach--capture) tools are the exception: they inject into /
+simulation and reset the replay afterwards, so they do not mutate the capture either. Two groups step
+outside read-only: `save_texture` **writes an image file to disk** (it does not modify the capture —
+see [Export & artifacts](#export--artifacts)), and the 7
+[process attach & capture](#process-attach--capture) tools inject into /
 connect to and capture from a running process. Resource IDs are exchanged as their string form (e.g.
 `"ResourceId::1234"`) produced by the `list_*` tools and accepted back by `get_resource`.
 
@@ -394,6 +396,27 @@ run on the replay thread.
 |---|---|---|
 | `list_counters` | *(none)* | The GPU performance counters available for this capture/replay — each with id, name, category, description, unit and result type. Empty (with a note) if the replay backend exposes none. |
 | `sample_counters` | `counters`, `sort`, `minEventId`, `maxEventId`, `limit` | Sample GPU counters across the frame's events in one `FetchCounters` pass. `counters` is an array of ids and/or names (defaults to GPU duration). Rows are `{eventId, values:{counterName:value}}`, sorted by the first counter descending (most-expensive-first) unless `sort:"eventId"` — the direct way to find the slowest draws/dispatches. Row count capped (default 100 / max 2000), bounded with `minEventId`/`maxEventId`; reports `totalEvents` and `truncated`. |
+
+### Export & artifacts
+
+This is the only tool that **writes a file to disk**. It does not modify the capture; it encodes a
+texture subresource and returns the path so the agent can present the image to the user with its own
+file mechanism (e.g. `SendUserFile`) — the MCP server never surfaces the file itself.
+
+The path policy is conservative by design:
+
+- By default the file is written into **`%TEMP%/renderdoc_mcp/`** (created if missing).
+- `filename` (optional) is a **basename only** — anything containing a path separator, drive
+  specifier or `..` is rejected — written into that temp directory. If omitted, a name is
+  auto-generated as `tex_<resource>_e<event>_m<mip>_s<slice>.<ext>`.
+- `path` (optional escape hatch) is an explicit **absolute** path, accepted only if its parent
+  directory already exists.
+- An existing file is **never overwritten** unless `overwrite: true`.
+- The file extension is always forced to match the chosen `format`, so the name matches the bytes.
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `save_texture` | `resourceId` *(required)*, `format`, `mip`, `slice`, `sample`, `jpegQuality`, `filename`, `path`, `overwrite` | Saves one texture subresource (mip/slice/sample) to an image file and returns the absolute `path`, byte size, `format`, mip dimensions, and the resource id/name. `format` is `png` (default), `jpg`, `bmp`, `tga`, `hdr`, `exr` or `dds` (PNG/JPG/BMP/TGA are 8-bit LDR; HDR/EXR/DDS preserve float/HDR data). Encoded via RenderDoc's `SaveTexture` with the Texture Viewer's default mapping (samples are resolve-averaged unless `sample` is given; `slice: -1` writes all slices where the format allows). Unlike `get_texture_data` (raw bytes) this produces a **viewable image**. |
 
 ### Process attach & capture
 
@@ -581,10 +604,11 @@ every varying, decoded from the shader's output signature).
 
 What is still missing here:
 
-- **Texture analysis & export** — `get_texture_stats` now gives per-channel decoded summary
-  statistics (min / max / mean / stddev plus NaN / Inf / zero / one counts) for regular formats.
-  Still missing: saving / thumbnailing a subresource to an image file, and visualisation overlays
-  (wireframe, depth/stencil, quad overdraw, etc.). *(cf. `rd.texture.*`)*
+- **Texture analysis & export** — `get_texture_stats` gives per-channel decoded summary statistics
+  (min / max / mean / stddev plus NaN / Inf / zero / one counts) for regular formats, and
+  `save_texture` now saves a subresource to an image file (PNG / JPG / BMP / TGA / HDR / EXR / DDS —
+  see [Export & artifacts](#export--artifacts)). Still missing: visualisation overlays (wireframe,
+  depth/stencil, quad overdraw, etc.). *(cf. `rd.texture.*`)*
 - **Mesh / geometry** — `get_postvs_data` returns the post-VS / post-GS **position** stream, and
   `get_postvs_outputs` now returns the **full** per-vertex output (all varyings, decoded via the
   output signature, with Vulkan post-VS alignment), both in draw order resolving the output index
@@ -660,9 +684,11 @@ What is still missing here:
 
 ### Export & artifacts
 
-- Save textures/buffers/meshes to files, export pipeline-state / event-tree JSON, screenshots,
-  and bundled "repro" or Markdown reports an agent could attach to a bug. *(cf. `rd.export.*`,
-  `rd.util.*`)*
+- `save_texture` saves a texture subresource to an image file (PNG / JPG / BMP / TGA / HDR / EXR /
+  DDS) under a conservative temp-dir / no-blind-overwrite policy — the first file-writing tool.
+  Still missing: saving **buffers** and **meshes** to files, exporting pipeline-state / event-tree
+  JSON, framebuffer screenshots, and bundled "repro" or Markdown reports an agent could attach to a
+  bug. *(cf. `rd.export.*`, `rd.util.*`)*
 
 ### Higher-level analysis ("macros")
 

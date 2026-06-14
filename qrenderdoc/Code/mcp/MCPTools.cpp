@@ -33,6 +33,8 @@
 #include <functional>
 #include <vector>
 #include <QByteArray>
+#include <QDir>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonValue>
@@ -3326,6 +3328,296 @@ static QJsonObject tool_get_texture_stats(ICaptureContext &ctx, QObject *anchor,
   return o;
 }
 
+/////////////////////////////////////////////////////////////////////////////////////////////
+// file-writing tools (export & artifacts)
+//
+// These are the only tools that write to disk. The path policy is conservative on purpose:
+//   - Default target dir is %TEMP%/renderdoc_mcp (created if missing).
+//   - Optional 'filename' is a basename only (no separators / drive / "..") written into that dir.
+//   - Optional 'path' is an explicit absolute escape hatch, allowed only if its parent dir exists.
+//   - An existing file is never overwritten unless overwrite:true.
+//   - The correct extension for the chosen format is always enforced so the name matches the bytes.
+// The MCP server returns the path to the agent; it does NOT surface files itself - the agent hands
+// the returned path to its own file-presentation mechanism (e.g. SendUserFile).
+
+// Replace any character that isn't safe in a bare filename with '_', and bound the length.
+static QString sanitizeForFilename(const QString &in)
+{
+  QString out;
+  for(const QChar c : in)
+  {
+    if(c.isLetterOrNumber() || c == QLatin1Char('_') || c == QLatin1Char('-') ||
+       c == QLatin1Char('.'))
+      out += c;
+    else
+      out += QLatin1Char('_');
+  }
+  if(out.isEmpty())
+    out = lit("unnamed");
+  if(out.length() > 64)
+    out = out.left(64);
+  return out;
+}
+
+// Resolve and validate the absolute output path for a file-writing tool, applying the temp-dir
+// policy described above. 'autoBaseName' is the auto-generated basename (no extension) used when no
+// explicit 'filename'/'path' is given; 'ext' is the canonical extension (no dot) forced onto the
+// result. Returns false and sets 'err' on any policy violation.
+static bool resolveOutputPath(const QJsonObject &args, const QString &autoBaseName,
+                              const QString &ext, QString &outPath, QString &err)
+{
+  const QString explicitPath = args.value(lit("path")).toString();
+  const bool overwrite = args.value(lit("overwrite")).toBool(false);
+
+  QString finalPath;
+  if(!explicitPath.isEmpty())
+  {
+    QFileInfo fi(explicitPath);
+    if(!fi.isAbsolute())
+    {
+      err = lit("'path' must be an absolute path. Omit it to write into the default temp directory, "
+                "or pass 'filename' for a basename within that directory.");
+      return false;
+    }
+    const QDir parent = fi.absoluteDir();
+    if(!parent.exists())
+    {
+      err = lit("The parent directory of 'path' does not exist (it must be created first): ") +
+            QDir::toNativeSeparators(parent.absolutePath());
+      return false;
+    }
+    finalPath = fi.absoluteFilePath();
+  }
+  else
+  {
+    const QString dir = QDir::tempPath() + lit("/renderdoc_mcp");
+    QDir d(dir);
+    if(!d.exists() && !d.mkpath(lit(".")))
+    {
+      err = lit("Could not create the output directory: ") + QDir::toNativeSeparators(dir);
+      return false;
+    }
+
+    QString base = args.value(lit("filename")).toString();
+    if(!base.isEmpty())
+    {
+      if(base.contains(QLatin1Char('/')) || base.contains(QLatin1Char('\\')) ||
+         base.contains(QLatin1Char(':')) || base.contains(lit("..")))
+      {
+        err = lit("'filename' must be a bare file name with no path separators, drive specifier or "
+                  "'..'. Use 'path' for an explicit absolute location.");
+        return false;
+      }
+    }
+    else
+    {
+      base = autoBaseName;
+    }
+    finalPath = d.absoluteFilePath(base);
+  }
+
+  // enforce the extension so the file's name matches its actual contents/format
+  if(!finalPath.endsWith(lit(".") + ext, Qt::CaseInsensitive))
+    finalPath += lit(".") + ext;
+
+  const QFileInfo out(finalPath);
+  if(out.exists() && !overwrite)
+  {
+    err = lit("Refusing to overwrite an existing file: ") +
+          QDir::toNativeSeparators(out.absoluteFilePath()) +
+          lit(". Pass overwrite:true to replace it, or choose a different name.");
+    return false;
+  }
+
+  outPath = out.absoluteFilePath();
+  return true;
+}
+
+// Map a format string to an image FileType plus its canonical extension. Returns false if unknown.
+static bool parseImageFileType(const QString &s, FileType &ft, QString &ext)
+{
+  const QString l = s.toLower();
+  if(l == lit("png"))
+  {
+    ft = FileType::PNG;
+    ext = lit("png");
+  }
+  else if(l == lit("jpg") || l == lit("jpeg"))
+  {
+    ft = FileType::JPG;
+    ext = lit("jpg");
+  }
+  else if(l == lit("bmp"))
+  {
+    ft = FileType::BMP;
+    ext = lit("bmp");
+  }
+  else if(l == lit("tga"))
+  {
+    ft = FileType::TGA;
+    ext = lit("tga");
+  }
+  else if(l == lit("hdr"))
+  {
+    ft = FileType::HDR;
+    ext = lit("hdr");
+  }
+  else if(l == lit("exr"))
+  {
+    ft = FileType::EXR;
+    ext = lit("exr");
+  }
+  else if(l == lit("dds"))
+  {
+    ft = FileType::DDS;
+    ext = lit("dds");
+  }
+  else
+  {
+    return false;
+  }
+  return true;
+}
+
+static QJsonObject tool_save_texture(ICaptureContext &ctx, QObject *anchor, const QJsonObject &args,
+                                     bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  const QString idStr = readIdArg(args);
+  if(idStr.isEmpty())
+  {
+    isError = true;
+    return errorObj(lit("Missing required argument 'resourceId' (a texture id from list_textures)."));
+  }
+
+  QString fmtArg = args.value(lit("format")).toString();
+  if(fmtArg.isEmpty())
+    fmtArg = lit("png");
+  FileType fileType;
+  QString ext;
+  if(!parseImageFileType(fmtArg, fileType, ext))
+  {
+    isError = true;
+    return errorObj(lit("Unknown 'format' '") + fmtArg +
+                    lit("'. Use one of: png, jpg, bmp, tga, hdr, exr, dds."));
+  }
+
+  const int mip = args.value(lit("mip")).toInt(0);
+  const int slice = args.value(lit("slice")).toInt(0);
+  const bool haveSample = args.contains(lit("sample"));
+  const int sampleArg = args.value(lit("sample")).toInt(0);
+  int jpegQuality = args.value(lit("jpegQuality")).toInt(90);
+  if(jpegQuality < 1)
+    jpegQuality = 1;
+  if(jpegQuality > 100)
+    jpegQuality = 100;
+
+  // resolve the texture and grab its description on the UI thread first
+  ResourceId id;
+  bool found = false;
+  uint32_t w = 0, h = 0, mips = 1, arraysize = 1, msSamp = 1;
+  uint32_t curEvent = 0;
+  QString resName;
+  GUIInvoke::blockcall(anchor, [&]() {
+    if(!resolveResourceId(ctx, idStr, id))
+      return;
+    TextureDescription *t = ctx.GetTexture(id);
+    if(!t)
+      return;
+    found = true;
+    w = t->width;
+    h = t->height;
+    mips = t->mips;
+    arraysize = t->arraysize;
+    msSamp = t->msSamp;
+    curEvent = ctx.CurEvent();
+    resName = qs(ctx.GetResourceName(id));
+  });
+
+  if(!found)
+  {
+    isError = true;
+    return errorObj(lit("No texture found with id ") + idStr);
+  }
+
+  // build the default basename: tex_<name>_e<event>_m<mip>_s<slice>
+  const QString autoBase = lit("tex_") + sanitizeForFilename(resName) + lit("_e") +
+                           QString::number(curEvent) + lit("_m") + QString::number(mip) + lit("_s") +
+                           QString::number(slice);
+
+  QString outPath;
+  QString pathErr;
+  if(!resolveOutputPath(args, autoBase, ext, outPath, pathErr))
+  {
+    isError = true;
+    return errorObj(pathErr);
+  }
+
+  const QString nativePath = QDir::toNativeSeparators(outPath);
+
+  TextureSave save;
+  save.resourceId = id;
+  save.destType = fileType;
+  save.mip = mip;
+  save.slice.sliceIndex = slice;
+  save.sample.sampleIndex =
+      haveSample && sampleArg >= 0 ? (uint32_t)sampleArg : TextureSampleMapping::ResolveSamples;
+  save.jpegQuality = jpegQuality;
+  // typeCast (Typeless = no cast), comp (0..1 black/white point), alpha (Preserve), channelExtract
+  // (-1 = all) all keep their defaults: a faithful "save this subresource as an image".
+
+  ResultDetails res = {ResultCode::Succeeded};
+  ctx.Replay().BlockInvoke([&](IReplayController *r) { res = r->SaveTexture(save, nativePath); });
+
+  if(!res.OK())
+  {
+    isError = true;
+    return errorObj(lit("SaveTexture failed: ") + qs(res.Message()));
+  }
+
+  const QFileInfo written(outPath);
+  if(!written.exists() || written.size() == 0)
+  {
+    isError = true;
+    return errorObj(lit("SaveTexture reported success but no non-empty file was produced at ") +
+                    nativePath);
+  }
+
+  uint32_t mipW = w >> mip, mipH = h >> mip;
+  if(mipW < 1)
+    mipW = 1;
+  if(mipH < 1)
+    mipH = 1;
+
+  QJsonObject o;
+  o[lit("path")] = nativePath;
+  o[lit("bytes")] = (qint64)written.size();
+  o[lit("format")] = ext;
+  o[lit("width")] = (qint64)mipW;
+  o[lit("height")] = (qint64)mipH;
+  o[lit("mip")] = (qint64)mip;
+  o[lit("slice")] = (qint64)slice;
+  if(haveSample && sampleArg >= 0)
+    o[lit("sample")] = (qint64)sampleArg;
+  else
+    o[lit("sample")] = lit("resolve-average");
+  o[lit("multisampled")] = (msSamp > 1);
+  o[lit("arraySlices")] = (qint64)arraysize;
+  o[lit("mipCount")] = (qint64)mips;
+  o[lit("resource")] = idStr;
+  o[lit("resourceName")] = resName;
+  o[lit("note")] = lit("File written to disk by RenderDoc. The path is returned to the agent; the "
+                       "MCP server does not surface the file itself - present it to the user with "
+                       "your own file mechanism (e.g. SendUserFile).");
+  return o;
+}
+
 // Human-readable suffix for a counter's unit.
 static QString counterUnitStr(CounterUnit u)
 {
@@ -6111,6 +6403,45 @@ QJsonArray MCPServer::toolDefinitions()
         props, QStringList() << lit("resourceId")));
   }
 
+  {
+    QJsonObject props;
+    props[lit("resourceId")] = prop(lit("string"), lit("The texture resource id (from "
+                                                       "list_textures)."));
+    props[lit("format")] = prop(lit("string"), lit("Image file format: png (default), jpg, bmp, "
+                                                   "tga, hdr, exr or dds. PNG/JPG/BMP/TGA are 8-bit "
+                                                   "LDR; HDR/EXR/DDS preserve float/HDR data. The "
+                                                   "file extension is forced to match."));
+    props[lit("mip")] = prop(lit("integer"), lit("Mip level to save (default 0)."));
+    props[lit("slice")] = prop(lit("integer"), lit("Array/3D/cubemap slice to save (default 0; -1 "
+                                                   "writes all slices in formats that support it)."));
+    props[lit("sample")] = prop(lit("integer"), lit("MSAA sample index to save. Omit to "
+                                                    "resolve-average all samples (the default)."));
+    props[lit("jpegQuality")] = prop(lit("integer"), lit("JPG quality 1-100 (default 90); only used "
+                                                         "for format=jpg."));
+    props[lit("filename")] = prop(lit("string"), lit("Optional output file name (basename only, no "
+                                                     "path separators). Written into the temp "
+                                                     "directory %TEMP%/renderdoc_mcp. If omitted, a "
+                                                     "name is auto-generated from the resource, "
+                                                     "event and mip/slice."));
+    props[lit("path")] = prop(lit("string"), lit("Optional explicit ABSOLUTE output path (escape "
+                                                 "hatch). Allowed only if its parent directory "
+                                                 "already exists. Overrides 'filename'."));
+    props[lit("overwrite")] = prop(lit("boolean"), lit("Allow replacing an existing file at the "
+                                                       "target path (default false: existing files "
+                                                       "are never overwritten)."));
+    tools.append(toolDef(
+        lit("save_texture"),
+        lit("Save a texture subresource (one mip/slice/sample) to an image FILE on disk and return "
+            "its path - the way to produce a VIEWABLE image of a render target / texture (unlike "
+            "get_texture_data which returns raw bytes). Encodes via RenderDoc's SaveTexture with the "
+            "Texture Viewer's default mapping. WRITES A FILE: by default into the temp directory "
+            "%TEMP%/renderdoc_mcp; an existing file is never overwritten unless overwrite:true. The "
+            "MCP server returns the path only - it does not display the image; the calling agent "
+            "should surface the file to the user itself (e.g. SendUserFile). Returns path, byte "
+            "size, format and dimensions."),
+        props, QStringList() << lit("resourceId")));
+  }
+
   tools.append(toolDef(
       lit("list_counters"),
       lit("List the GPU performance counters available for this capture/replay (e.g. GPU duration, "
@@ -6454,6 +6785,8 @@ bool MCPServer::callTool(const QString &name, const QJsonObject &args, QJsonObje
     payload = tool_get_texture_data(m_Ctx, this, args, isError);
   else if(name == lit("get_texture_stats"))
     payload = tool_get_texture_stats(m_Ctx, this, args, isError);
+  else if(name == lit("save_texture"))
+    payload = tool_save_texture(m_Ctx, this, args, isError);
   else if(name == lit("list_counters"))
     payload = tool_list_counters(m_Ctx, this, isError);
   else if(name == lit("sample_counters"))
