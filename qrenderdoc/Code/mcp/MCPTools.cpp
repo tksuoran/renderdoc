@@ -29,6 +29,7 @@
 
 #include <string.h>
 #include <functional>
+#include <vector>
 #include <QByteArray>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -2529,6 +2530,446 @@ static QJsonObject tool_get_postvs_data(ICaptureContext &ctx, QObject *anchor,
   return o;
 }
 
+static QJsonObject tool_get_texture_data(ICaptureContext &ctx, QObject *anchor,
+                                         const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  const QString idStr = readIdArg(args);
+  if(idStr.isEmpty())
+  {
+    isError = true;
+    return errorObj(lit("Missing required argument 'resourceId' (a texture id from list_textures)."));
+  }
+
+  const uint32_t mip = (uint32_t)args.value(lit("mip")).toInt(0);
+  const uint32_t slice = (uint32_t)args.value(lit("slice")).toInt(0);
+  const uint32_t sample = (uint32_t)args.value(lit("sample")).toInt(0);
+  uint64_t offset = (uint64_t)args.value(lit("offset")).toDouble(0);
+  int length = args.value(lit("length")).toInt(4096);
+  if(length < 1)
+    length = 1;
+  if(length > 131072)
+    length = 131072;
+
+  ResourceId id;
+  bool found = false;
+  ResourceFormat fmt;
+  uint32_t w = 0, h = 0, d = 0;
+  GUIInvoke::blockcall(anchor, [&]() {
+    if(!resolveResourceId(ctx, idStr, id))
+      return;
+    TextureDescription *t = ctx.GetTexture(id);
+    if(!t)
+      return;
+    found = true;
+    fmt = t->format;
+    w = t->width;
+    h = t->height;
+    d = t->depth;
+  });
+
+  if(!found)
+  {
+    isError = true;
+    return errorObj(lit("No texture found with id ") + idStr);
+  }
+
+  bytebuf data;
+  ctx.Replay().BlockInvoke(
+      [&](IReplayController *r) { data = r->GetTextureData(id, Subresource(mip, slice, sample)); });
+
+  const uint64_t total = data.size();
+  if(offset > total)
+    offset = total;
+  uint64_t len = (uint64_t)length;
+  if(len > total - offset)
+    len = total - offset;
+
+  const QByteArray raw((const char *)data.data() + (size_t)offset, (int)len);
+
+  uint32_t mipW = w >> mip, mipH = h >> mip, mipD = d >> mip;
+  if(mipW < 1)
+    mipW = 1;
+  if(mipH < 1)
+    mipH = 1;
+  if(mipD < 1)
+    mipD = 1;
+
+  QJsonObject o;
+  o[lit("resource")] = idStr;
+  o[lit("mip")] = (qint64)mip;
+  o[lit("slice")] = (qint64)slice;
+  o[lit("sample")] = (qint64)sample;
+  o[lit("width")] = (qint64)mipW;
+  o[lit("height")] = (qint64)mipH;
+  o[lit("depth")] = (qint64)mipD;
+  o[lit("format")] = qs(fmt.Name());
+  if(!fmt.Special())
+  {
+    const int bpp = (int)fmt.compByteWidth * (int)fmt.compCount;
+    o[lit("bytesPerPixel")] = bpp;
+    o[lit("rowPitchBytes")] = (qint64)((uint64_t)mipW * (uint64_t)bpp);
+  }
+  else
+  {
+    o[lit("note")] = lit("Special/packed or block-compressed format - bytes are raw; interpret per "
+                         "the format name.");
+  }
+  o[lit("subresourceByteLength")] = (qint64)total;
+  o[lit("byteOffset")] = (qint64)offset;
+  o[lit("returnedBytes")] = (qint64)len;
+  o[lit("truncated")] = (offset + len < total);
+  o[lit("hex")] = QString::fromLatin1(raw.toHex().constData());
+  return o;
+}
+
+// Parse a hex byte string (optionally "0x"-prefixed / whitespace-separated) into raw bytes.
+static bool parseHexBytes(const QString &in, QByteArray &out)
+{
+  QString s = in;
+  s.remove(QLatin1Char(' '));
+  s.remove(QLatin1Char('\t'));
+  if(s.startsWith(lit("0x")) || s.startsWith(lit("0X")))
+    s = s.mid(2);
+  if(s.isEmpty() || (s.size() % 2) != 0)
+    return false;
+  out = QByteArray::fromHex(s.toLatin1());
+  // fromHex silently drops invalid nibbles, so confirm the full string was hex
+  return out.size() == s.size() / 2;
+}
+
+// Encode a single scalar (a BufElemFormat, components ignored) into little-endian bytes. Half is not
+// supported (callers should use a hex pattern for those).
+static bool encodeScalarBytes(const BufElemFormat &f, double value, QByteArray &out)
+{
+  if(f.isFloat && f.isHalf)
+    return false;
+  out.resize(f.compSize);
+  byte *p = (byte *)out.data();
+  if(f.isFloat)
+  {
+    float v = (float)value;
+    memcpy(p, &v, 4);
+  }
+  else if(f.isSigned)
+  {
+    int64_t v = (int64_t)value;
+    if(f.compSize == 4)
+    {
+      int32_t x = (int32_t)v;
+      memcpy(p, &x, 4);
+    }
+    else if(f.compSize == 2)
+    {
+      int16_t x = (int16_t)v;
+      memcpy(p, &x, 2);
+    }
+    else
+    {
+      int8_t x = (int8_t)v;
+      memcpy(p, &x, 1);
+    }
+  }
+  else
+  {
+    uint64_t v = (uint64_t)value;
+    if(f.compSize == 4)
+    {
+      uint32_t x = (uint32_t)v;
+      memcpy(p, &x, 4);
+    }
+    else if(f.compSize == 2)
+    {
+      uint16_t x = (uint16_t)v;
+      memcpy(p, &x, 2);
+    }
+    else
+    {
+      uint8_t x = (uint8_t)v;
+      memcpy(p, &x, 1);
+    }
+  }
+  return true;
+}
+
+static QJsonObject tool_search_buffer(ICaptureContext &ctx, QObject *anchor, const QJsonObject &args,
+                                      bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  const QString idStr = readIdArg(args);
+  if(idStr.isEmpty())
+  {
+    isError = true;
+    return errorObj(lit("Missing required argument 'resourceId' (a buffer id from list_buffers)."));
+  }
+
+  // build the search needle from either a hex pattern or a typed scalar value
+  QByteArray needle;
+  const QString patHex = args.value(lit("pattern")).toString();
+  if(!patHex.isEmpty())
+  {
+    if(!parseHexBytes(patHex, needle))
+    {
+      isError = true;
+      return errorObj(lit("Invalid 'pattern' - expected an even-length hex byte string, e.g. "
+                          "\"deadbeef\" or \"00 00 80 3f\"."));
+    }
+  }
+  else if(args.contains(lit("value")))
+  {
+    BufElemFormat f;
+    if(!parseBufferFormat(args.value(lit("valueFormat")).toString(), f) || f.isHalf)
+    {
+      isError = true;
+      return errorObj(lit("For 'value', provide 'valueFormat' as one of float|int|uint|short|"
+                          "ushort|byte|ubyte (half not supported - use a hex 'pattern')."));
+    }
+    if(!encodeScalarBytes(f, args.value(lit("value")).toDouble(), needle))
+    {
+      isError = true;
+      return errorObj(lit("Could not encode 'value' for the given 'valueFormat'."));
+    }
+  }
+  else
+  {
+    isError = true;
+    return errorObj(lit("Provide 'pattern' (hex bytes) or 'value' + 'valueFormat'."));
+  }
+
+  if(needle.isEmpty())
+  {
+    isError = true;
+    return errorObj(lit("Empty search pattern."));
+  }
+
+  ResourceId id;
+  bool found = false;
+  uint64_t bufLen = 0;
+  GUIInvoke::blockcall(anchor, [&]() {
+    if(!resolveResourceId(ctx, idStr, id))
+      return;
+    BufferDescription *b = ctx.GetBuffer(id);
+    if(!b)
+      return;
+    found = true;
+    bufLen = b->length;
+  });
+
+  if(!found)
+  {
+    isError = true;
+    return errorObj(lit("No buffer found with id ") + idStr);
+  }
+
+  uint64_t offset = (uint64_t)args.value(lit("offset")).toDouble(0);
+  if(offset > bufLen)
+    offset = bufLen;
+  const uint64_t avail = bufLen - offset;
+  uint64_t lenArg = (uint64_t)args.value(lit("length")).toDouble(0);
+  uint64_t regionLen = (lenArg > 0 && lenArg < avail) ? lenArg : avail;
+
+  // bound the scanned region so a long-running tool can't stall the shared replay controller
+  const uint64_t cap = 16ull * 1024 * 1024;
+  bool searchTruncated = false;
+  if(regionLen > cap)
+  {
+    regionLen = cap;
+    searchTruncated = true;
+  }
+
+  bytebuf data;
+  if(regionLen > 0)
+    ctx.Replay().BlockInvoke(
+        [&](IReplayController *r) { data = r->GetBufferData(id, offset, regionLen); });
+
+  const byte *dptr = data.data();
+  const int n = (int)data.size();
+  const int m = needle.size();
+  const int maxMatches = 1000;
+
+  QJsonArray offsets;
+  int matchCount = 0;
+  for(int i = 0; i + m <= n; i++)
+  {
+    if(memcmp(dptr + i, needle.constData(), (size_t)m) == 0)
+    {
+      if(offsets.size() < maxMatches)
+        offsets.append((qint64)(offset + (uint64_t)i));
+      matchCount++;
+    }
+  }
+
+  QJsonObject o;
+  o[lit("resource")] = idStr;
+  o[lit("bufferByteLength")] = (qint64)bufLen;
+  o[lit("searchByteOffset")] = (qint64)offset;
+  o[lit("searchedBytes")] = (qint64)data.size();
+  o[lit("patternBytes")] = QString::fromLatin1(needle.toHex().constData());
+  o[lit("matchCount")] = matchCount;
+  o[lit("returned")] = offsets.size();
+  if(offsets.size() < matchCount)
+    o[lit("offsetsTruncated")] = true;
+  if(searchTruncated)
+    o[lit("searchTruncated")] = true;
+  o[lit("offsets")] = offsets;
+  return o;
+}
+
+// One field of a struct layout for decode_structured_buffer.
+struct StructBufField
+{
+  QString name;
+  BufElemFormat fmt;
+  int byteOffset = 0;
+  int size = 0;
+};
+
+static QJsonObject tool_decode_structured_buffer(ICaptureContext &ctx, QObject *anchor,
+                                                 const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, anchor, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  const QString idStr = readIdArg(args);
+  if(idStr.isEmpty())
+  {
+    isError = true;
+    return errorObj(lit("Missing required argument 'resourceId' (a buffer id from list_buffers)."));
+  }
+
+  const QJsonArray fieldsArr = args.value(lit("fields")).toArray();
+  if(fieldsArr.isEmpty())
+  {
+    isError = true;
+    return errorObj(lit("Missing 'fields' - an array of {name, format, byteOffset?} objects "
+                        "describing the struct layout (format: float, float2..4, int, uint, etc.)."));
+  }
+
+  // parse the layout; byteOffset defaults to tightly-packed running offset
+  std::vector<StructBufField> fields;
+  int running = 0, maxEnd = 0;
+  for(const QJsonValue &fv : fieldsArr)
+  {
+    const QJsonObject fo = fv.toObject();
+    StructBufField sf;
+    sf.name = fo.value(lit("name")).toString();
+    if(sf.name.isEmpty())
+      sf.name = QFormatStr("field%1").arg((int)fields.size());
+    if(!parseBufferFormat(fo.value(lit("format")).toString(), sf.fmt))
+    {
+      isError = true;
+      return errorObj(lit("Invalid 'format' for field '") + sf.name +
+                      lit("' (use float, float2..4, int, uint, short, ushort, byte, ubyte)."));
+    }
+    sf.size = sf.fmt.compSize * sf.fmt.components;
+    sf.byteOffset = fo.contains(lit("byteOffset")) ? (int)fo.value(lit("byteOffset")).toDouble() : running;
+    running = sf.byteOffset + sf.size;
+    if(sf.byteOffset + sf.size > maxEnd)
+      maxEnd = sf.byteOffset + sf.size;
+    fields.push_back(sf);
+  }
+
+  int stride = args.value(lit("stride")).toInt(0);
+  if(stride <= 0)
+    stride = maxEnd;
+  if(stride <= 0)
+  {
+    isError = true;
+    return errorObj(lit("Computed struct stride is zero; specify 'stride' explicitly."));
+  }
+
+  const uint64_t offset = (uint64_t)args.value(lit("offset")).toDouble(0);
+  int count = args.value(lit("count")).toInt(0);
+
+  ResourceId id;
+  bool found = false;
+  uint64_t bufLen = 0;
+  GUIInvoke::blockcall(anchor, [&]() {
+    if(!resolveResourceId(ctx, idStr, id))
+      return;
+    BufferDescription *b = ctx.GetBuffer(id);
+    if(!b)
+      return;
+    found = true;
+    bufLen = b->length;
+  });
+
+  if(!found)
+  {
+    isError = true;
+    return errorObj(lit("No buffer found with id ") + idStr);
+  }
+
+  const uint64_t avail = (offset < bufLen) ? (bufLen - offset) : 0;
+  int maxCount = (int)(avail / (uint64_t)stride);
+  if(count <= 0 || count > maxCount)
+    count = maxCount;
+  if(count > 1024)
+    count = 1024;
+
+  const uint64_t readLen = (uint64_t)count * (uint64_t)stride;
+
+  bytebuf data;
+  if(readLen > 0)
+    ctx.Replay().BlockInvoke(
+        [&](IReplayController *r) { data = r->GetBufferData(id, offset, readLen); });
+
+  const byte *p = data.data();
+  const int have = (int)(data.size() / (size_t)stride);
+
+  QJsonArray elems;
+  for(int e = 0; e < have; e++)
+  {
+    const byte *base = p + (size_t)e * (size_t)stride;
+    QJsonObject obj;
+    for(const StructBufField &sf : fields)
+    {
+      const byte *fp = base + sf.byteOffset;
+      if(fp + sf.size > p + data.size())
+        continue;
+      if(sf.fmt.components == 1)
+      {
+        obj[sf.name] = decodeBufferComponent(fp, sf.fmt);
+      }
+      else
+      {
+        QJsonArray comps;
+        for(int c = 0; c < sf.fmt.components; c++)
+          comps.append(decodeBufferComponent(fp + (size_t)c * sf.fmt.compSize, sf.fmt));
+        obj[sf.name] = comps;
+      }
+    }
+    elems.append(obj);
+  }
+
+  QJsonObject o;
+  o[lit("resource")] = idStr;
+  o[lit("stride")] = stride;
+  o[lit("fieldCount")] = (int)fields.size();
+  o[lit("byteOffset")] = (qint64)offset;
+  o[lit("bufferByteLength")] = (qint64)bufLen;
+  o[lit("returnedElements")] = elems.size();
+  o[lit("truncated")] = (offset + readLen < bufLen);
+  o[lit("elements")] = elems;
+  return o;
+}
+
 static QJsonObject tool_list_resources(ICaptureContext &ctx, QObject *anchor,
                                        const QJsonObject &args, bool &isError)
 {
@@ -4633,6 +5074,69 @@ QJsonArray MCPServer::toolDefinitions()
   }
 
   {
+    QJsonObject props;
+    props[lit("resourceId")] = prop(lit("string"), lit("The texture resource id (from "
+                                                       "list_textures)."));
+    props[lit("mip")] = prop(lit("integer"), lit("Mip level (default 0)."));
+    props[lit("slice")] = prop(lit("integer"), lit("Array/3D/cubemap slice (default 0)."));
+    props[lit("sample")] = prop(lit("integer"), lit("Sample index for an MSAA texture (default 0)."));
+    props[lit("offset")] = prop(lit("integer"), lit("Byte offset within the subresource to start "
+                                                    "reading (default 0)."));
+    props[lit("length")] = prop(lit("integer"), lit("Number of bytes to return (default 4096, max "
+                                                    "131072)."));
+    tools.append(toolDef(
+        lit("get_texture_data"),
+        lit("Read the raw bytes of a whole texture subresource (one mip/slice/sample) as hex, in a "
+            "single bulk readback, plus metadata: mip dimensions, format, and (for regular formats) "
+            "bytes-per-pixel and row pitch so the bytes can be decoded. Length-capped with "
+            "offset/length paging and a truncated flag. Unlike read_texture_region (which is capped "
+            "at 1024 pixels via per-pixel picks) this returns the full subresource efficiently."),
+        props, QStringList() << lit("resourceId")));
+  }
+
+  {
+    QJsonObject props;
+    props[lit("resourceId")] = prop(lit("string"), lit("The buffer resource id (from list_buffers)."));
+    props[lit("pattern")] = prop(lit("string"), lit("Byte pattern to find, as a hex string (e.g. "
+                                                    "\"deadbeef\" or \"00 00 80 3f\")."));
+    props[lit("value")] = prop(lit("number"), lit("Alternatively, a numeric value to find (encoded "
+                                                  "to bytes via 'valueFormat')."));
+    props[lit("valueFormat")] = prop(lit("string"), lit("Format for 'value': float, int, uint, "
+                                                        "short, ushort, byte or ubyte."));
+    props[lit("offset")] = prop(lit("integer"), lit("Byte offset to start searching from (default 0)."));
+    props[lit("length")] = prop(lit("integer"), lit("Number of bytes to search (default: to end of "
+                                                    "buffer; capped at 16 MiB)."));
+    tools.append(toolDef(
+        lit("search_buffer"),
+        lit("Search a buffer for a byte pattern - either a hex 'pattern' or a typed 'value' + "
+            "'valueFormat' (useful for finding a magic number, a specific index/id, or a known "
+            "float). Returns the matching byte offsets (capped) plus total match count. The scanned "
+            "region is bounded."),
+        props, QStringList() << lit("resourceId")));
+  }
+
+  {
+    QJsonObject props;
+    props[lit("resourceId")] = prop(lit("string"), lit("The buffer resource id (from list_buffers)."));
+    props[lit("fields")] = prop(lit("array"), lit("Struct layout: an array of {name, format, "
+                                                  "byteOffset?} objects. format is float, "
+                                                  "float2..4, int, uint, short, ushort, byte, ubyte. "
+                                                  "byteOffset defaults to tightly-packed order."));
+    props[lit("stride")] = prop(lit("integer"), lit("Bytes between consecutive structs (default: "
+                                                    "the end of the last field)."));
+    props[lit("offset")] = prop(lit("integer"), lit("Byte offset to start decoding from (default 0)."));
+    props[lit("count")] = prop(lit("integer"), lit("Number of structs to decode (default: as many "
+                                                   "as fit, capped at 1024)."));
+    tools.append(toolDef(
+        lit("decode_structured_buffer"),
+        lit("Decode a buffer as an array of structs given a field layout (name/format/optional "
+            "byteOffset per field, plus a stride) - for StructuredBuffers / SSBOs / interleaved "
+            "vertex data. Each element is returned as a named object. Use decode_buffer for a flat "
+            "array of one element format. Element count capped; reports truncation."),
+        props, QStringList() << lit("resourceId") << lit("fields")));
+  }
+
+  {
     QJsonObject props = pagingProps(lit("resources"));
     props[lit("type")] = prop(lit("string"), lit("Optional resource type filter (e.g. Texture, "
                                                   "Buffer, Shader), case-insensitive."));
@@ -4894,6 +5398,12 @@ bool MCPServer::callTool(const QString &name, const QJsonObject &args, QJsonObje
     payload = tool_decode_buffer(m_Ctx, this, args, isError);
   else if(name == lit("get_postvs_data"))
     payload = tool_get_postvs_data(m_Ctx, this, args, isError);
+  else if(name == lit("get_texture_data"))
+    payload = tool_get_texture_data(m_Ctx, this, args, isError);
+  else if(name == lit("search_buffer"))
+    payload = tool_search_buffer(m_Ctx, this, args, isError);
+  else if(name == lit("decode_structured_buffer"))
+    payload = tool_decode_structured_buffer(m_Ctx, this, args, isError);
   else if(name == lit("list_resources"))
     payload = tool_list_resources(m_Ctx, this, args, isError);
   else if(name == lit("list_textures"))
