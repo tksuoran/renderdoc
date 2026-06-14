@@ -1026,6 +1026,160 @@ static QJsonObject tool_trigger_capture(MCPServer *server, ICaptureContext &ctx,
 }
 
 /////////////////////////////////////////////////////////////////////////////////////////////
+// target enumeration / connect (for apps that already have RenderDoc loaded)
+//
+// Unlike attach_to_process (which injects), these talk to RenderDoc instances already present in
+// a process - e.g. an app that loaded the RenderDoc layer or the in-application API. Such an app
+// exposes a target-control port; we enumerate those ports and connect to one without injecting.
+
+struct TargetInfo
+{
+  uint32_t ident = 0;
+  uint32_t pid = 0;
+  QString target;
+  QString api;
+  bool busy = false;
+  QString busyClient;
+};
+
+// Enumerate RenderDoc target-control connections active on the local machine. For each, a
+// short-lived connection is opened (without forcing) just to read identifying metadata.
+static QList<TargetInfo> enumerateLocalTargets()
+{
+  QList<TargetInfo> out;
+
+  uint32_t ident = 0;
+  for(int guard = 0; guard < 256; guard++)
+  {
+    ident = RENDERDOC_EnumerateRemoteTargets(rdcstr(), ident);
+    if(ident == 0)
+      break;
+
+    TargetInfo ti;
+    ti.ident = ident;
+
+    // don't force the connection - we don't want to kick off whoever is already controlling it
+    ITargetControl *c =
+        RENDERDOC_CreateTargetControl(rdcstr(), ident, rdcstr("renderdoc-mcp-enum"), false);
+    if(c)
+    {
+      if(c->Connected())
+      {
+        ti.pid = c->GetPID();
+        ti.target = qs(c->GetTarget());
+        ti.api = qs(c->GetAPI());
+      }
+      else
+      {
+        ti.busy = true;
+        ti.busyClient = qs(c->GetBusyClient());
+        ti.target = qs(c->GetTarget());
+        ti.pid = c->GetPID();
+      }
+      c->Shutdown();
+    }
+
+    out.append(ti);
+  }
+
+  return out;
+}
+
+static QJsonObject tool_list_targets(MCPServer *server, bool &isError)
+{
+  (void)isError;
+  (void)server;
+
+  QList<TargetInfo> targets = enumerateLocalTargets();
+
+  QJsonArray arr;
+  for(const TargetInfo &t : targets)
+  {
+    QJsonObject o;
+    o[lit("ident")] = (qint64)t.ident;
+    if(t.pid)
+      o[lit("pid")] = (qint64)t.pid;
+    if(!t.target.isEmpty())
+      o[lit("target")] = t.target;
+    if(!t.api.isEmpty())
+      o[lit("api")] = t.api;
+    if(t.busy)
+    {
+      o[lit("busy")] = true;
+      if(!t.busyClient.isEmpty())
+        o[lit("busyClient")] = t.busyClient;
+    }
+    arr.append(o);
+  }
+
+  QJsonObject o;
+  o[lit("count")] = arr.size();
+  o[lit("targets")] = arr;
+  return o;
+}
+
+static QJsonObject tool_connect_to_target(MCPServer *server, const QJsonObject &args, bool &isError)
+{
+  MCPTargetControl *target = server->targetControl();
+  if(target->isConnected())
+  {
+    MCPTargetControl::Status s = target->status();
+    isError = true;
+    return errorObj(QFormatStr("Already connected to %1 [PID %2]. Call detach_process first.")
+                        .arg(s.target)
+                        .arg(s.pid));
+  }
+
+  uint32_t ident = (uint32_t)args.value(lit("ident")).toDouble();
+  const uint32_t pid = (uint32_t)args.value(lit("pid")).toDouble();
+
+  if(ident == 0 && pid == 0)
+  {
+    isError = true;
+    return errorObj(lit("Provide 'ident' (from list_targets) or 'pid'."));
+  }
+
+  // resolve a pid to its target ident by enumerating
+  if(ident == 0)
+  {
+    for(const TargetInfo &t : enumerateLocalTargets())
+    {
+      if(t.pid == pid)
+      {
+        ident = t.ident;
+        break;
+      }
+    }
+
+    if(ident == 0)
+    {
+      isError = true;
+      return errorObj(QFormatStr("No running RenderDoc target found for PID %1. Is the app "
+                                 "RenderDoc-enabled (layer active)?")
+                          .arg(pid));
+    }
+  }
+
+  QString error;
+  if(!target->connect(ident, lit("renderdoc-mcp"), error))
+  {
+    isError = true;
+    return errorObj(QFormatStr("Failed to connect to target ident %1: %2").arg(ident).arg(error));
+  }
+
+  MCPTargetControl::Status s = target->status();
+  QJsonObject o;
+  o[lit("ok")] = true;
+  o[lit("connected")] = true;
+  o[lit("ident")] = (qint64)ident;
+  o[lit("pid")] = (qint64)s.pid;
+  o[lit("target")] = s.target;
+  if(!s.api.isEmpty())
+    o[lit("api")] = s.api;
+  return o;
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////
 // tool catalog
 
 static QJsonObject prop(const QString &type, const QString &desc)
@@ -1215,6 +1369,28 @@ QJsonArray MCPServer::toolDefinitions()
         props));
   }
 
+  // target connect tools (for apps that already have RenderDoc - no injection)
+
+  tools.append(toolDef(
+      lit("list_targets"),
+      lit("List RenderDoc instances already running in local processes (apps that loaded the "
+          "RenderDoc layer or in-application API). Each entry has an ident (for connect_to_target), "
+          "pid, target name and API. Unlike list_processes, these are connectable without injecting."),
+      QJsonObject()));
+
+  {
+    QJsonObject props;
+    props[lit("ident")] = prop(lit("integer"), lit("The target ident from list_targets."));
+    props[lit("pid")] = prop(lit("integer"), lit("Alternatively, the process ID; its ident is "
+                                                 "resolved automatically from list_targets."));
+    tools.append(toolDef(
+        lit("connect_to_target"),
+        lit("Connect to a RenderDoc instance already running in a process (from list_targets), "
+            "without injecting. Use this for apps that are already RenderDoc-enabled. Afterwards "
+            "use trigger_capture / get_attach_status / detach_process as with attach_to_process."),
+        props));
+  }
+
   return tools;
 }
 
@@ -1264,6 +1440,10 @@ bool MCPServer::callTool(const QString &name, const QJsonObject &args, QJsonObje
     payload = tool_detach_process(this, isError);
   else if(name == lit("trigger_capture"))
     payload = tool_trigger_capture(this, m_Ctx, args, isError);
+  else if(name == lit("list_targets"))
+    payload = tool_list_targets(this, isError);
+  else if(name == lit("connect_to_target"))
+    payload = tool_connect_to_target(this, args, isError);
   else
     return false;
 

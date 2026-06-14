@@ -60,7 +60,7 @@ good at:
 | Agent transport | **Native MCP** (JSON-RPC over HTTP) | **CLI only** — agent shells out to `rdx.bat` / `bin/rdx`; no MCP transport |
 | What it drives | The **live, already-open** capture in the GUI | Its **own** headless replay session(s) it opens from `.rdc` files |
 | Dependencies | None beyond Qt | Bundles a full Python + `renderdoc.pyd` runtime |
-| Surface area | 19 tools (inspection + process attach/capture) | ~196 `rd.*` tools (read, write, debug, perf, export, remote) |
+| Surface area | 21 tools (inspection + process attach/connect/capture) | ~196 `rd.*` tools (read, write, debug, perf, export, remote) |
 | Capture source | The open capture; or inject into a running **local** process to make new captures | `rd.capture.open_file` / `open_replay`, incl. remote/Android |
 | Mutation | Navigation (`set_event`); opt-in process injection + capture trigger | Shader edit/replace, resource rename, capture trigger, etc. |
 | Sessions | Single (the open one) | Multiple isolated daemon contexts, warm resume |
@@ -141,6 +141,18 @@ capture frames from it. This is the capture-side counterpart to the inspection t
 Injection is a Windows capability (the platform this fork targets); on other platforms only
 launch-and-capture exists, which these tools do not cover.
 
+**For an app that is already RenderDoc-enabled** (it loaded the RenderDoc layer or the
+in-application API — e.g. a Vulkan app running with the capture layer), do **not** inject — that
+would put a second copy of RenderDoc in the process and conflict. Instead connect to the
+RenderDoc instance it already exposes:
+
+1. `list_targets` — enumerate RenderDoc instances already running locally (`ident`, `pid`,
+   target name, API).
+2. `connect_to_target` with that `ident` (or the `pid`) — opens the control connection without
+   injecting. Requires the connecting RenderDoc to be the **same build** that is active in the
+   target (a target-control connection is version-sensitive).
+3. `trigger_capture` / `get_attach_status` / `detach_process` — as above.
+
 ### Limits and behaviour
 
 - Request bodies are capped at 8 MiB; header block at 64 KiB.
@@ -158,8 +170,8 @@ launch-and-capture exists, which these tools do not cover.
 ## Reference for current capabilities
 
 The 14 inspection tools are **read-only** except `set_event`, which only changes the navigation
-position. The 5 [process attach & capture](#process-attach--capture) tools are the exception:
-they inject into and capture from a running process. Resource IDs are exchanged as their string
+position. The 7 [process attach & capture](#process-attach--capture) tools are the exception:
+they inject into / connect to and capture from a running process. Resource IDs are exchanged as their string
 form (e.g. `"ResourceId::1234"`) produced by the `list_*` tools and accepted back by
 `get_resource`.
 
@@ -212,15 +224,24 @@ form (e.g. `"ResourceId::1234"`) produced by the `list_*` tools and accepted bac
 
 ### Process attach & capture
 
-These drive the capture side rather than the open replay. `attach_to_process` requires
-RenderDoc's **"Allow process injection"** setting; the others operate on the single headless
-target-control connection it establishes. See [Attaching to a running
-process](#attaching-to-a-running-process).
+These drive the capture side rather than the open replay. There are two ways to obtain the
+single headless target-control connection they all share:
+
+- **Inject** into an app that does *not* already have RenderDoc — `attach_to_process` (requires
+  RenderDoc's **"Allow process injection"** setting).
+- **Connect** to an app that is *already* RenderDoc-enabled (loaded the layer or in-application
+  API) — `list_targets` + `connect_to_target`, no injection. This is the right path for an app
+  that already has RenderDoc in it; injecting a second copy would conflict.
+
+Once connected by either route, `get_attach_status` / `trigger_capture` / `detach_process`
+behave identically. See [Attaching to a running process](#attaching-to-a-running-process).
 
 | Tool | Arguments | Returns |
 |---|---|---|
 | `list_processes` | `offset`, `limit`, `filter` | Running local processes: pid, name, window title, command line. `filter` is a case-insensitive substring on the name. |
 | `attach_to_process` | `pid` *(required)* | Injects RenderDoc into the process and opens a control connection. Returns the target name, PID and API. Errors if injection is disabled or a process is already attached. |
+| `list_targets` | — | RenderDoc instances already running in local processes (apps that loaded the layer / in-app API). Each entry: `ident`, `pid`, `target` name, `api`, and `busy`/`busyClient` if another client holds it. Connectable without injecting. |
+| `connect_to_target` | `ident` *or* `pid` | Connects to an already-running RenderDoc target (from `list_targets`) without injecting. Pass its `ident`, or a `pid` to resolve the ident automatically. |
 | `get_attach_status` | — | `attached` flag and, when attached, the target name, PID, API, whether it is presenting/capturable, and how many captures it has produced. |
 | `trigger_capture` | `numFrames`, `timeoutMs`, `open` | Triggers a capture and waits (up to `timeoutMs`, default 10 s, max 60 s) for the resulting file(s); returns capture id / frame / path / size per capture, and `timedOut` if none arrived. `open: true` loads the newest into the replay view (replacing any open capture). |
 | `detach_process` | — | Closes the control connection; the target application keeps running. Returns `wasAttached`. |

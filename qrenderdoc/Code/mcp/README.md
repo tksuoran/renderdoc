@@ -54,11 +54,13 @@ Read-only inspection of the open capture:
 `list_textures`, `list_buffers`, `get_resource`, `get_shader`, `disassemble_shader`,
 `get_debug_messages`.
 
-Process attach / capture (capture side): `list_processes`, `attach_to_process`,
-`get_attach_status`, `trigger_capture`, `detach_process`. `attach_to_process` injects RenderDoc
-into a PID and is gated behind the `AllowProcessInject` config setting (the same one that governs
-the Inject-into-Process UI); the connection is owned by `MCPTargetControl` on its own pump
-thread.
+Process attach / connect / capture (capture side): `list_processes`, `attach_to_process`,
+`list_targets`, `connect_to_target`, `get_attach_status`, `trigger_capture`, `detach_process`.
+`attach_to_process` injects RenderDoc into a PID (gated behind the `AllowProcessInject` config
+setting, the same one that governs the Inject-into-Process UI). `connect_to_target` instead
+connects to a RenderDoc instance *already* present in a process (enumerated by `list_targets`) -
+the right path for an already-RenderDoc-enabled app, since injecting a second copy would conflict.
+Either route yields the single connection owned by `MCPTargetControl` on its own pump thread.
 
 Resource ids are exchanged as the string form (e.g. `"ResourceId::1234"`) produced by the
 `list_*` tools and accepted back by `get_resource`.
