@@ -818,6 +818,36 @@ static QJsonObject tool_get_resource_bindings(ICaptureContext &ctx, QObject *anc
   return o;
 }
 
+// Vulkan dynamic UBO/SSBO bindings (VK_DESCRIPTOR_TYPE_*_DYNAMIC) split their location: the
+// descriptor carries the static base byteOffset (often 0) and the actual per-bind offset lives in
+// the API pipeline state as a dynamic offset. Return the dynamic offset to ADD to
+// descriptor.byteOffset. Without it, a constant block bound from a ring buffer (a per-draw
+// sub-allocation - the common pattern) is read at the wrong sub-range and comes back all zeros.
+// Mirrors VulkanPipelineStateViewer's constant-buffer resolution; non-Vulkan APIs report 0. Must be
+// called on the UI thread (reads CurVulkanPipelineState).
+static uint64_t vulkanDynamicByteOffset(ICaptureContext &ctx, ShaderStage stage,
+                                        const DescriptorAccess &access)
+{
+  const VKPipe::State *vk = ctx.CurVulkanPipelineState();
+  if(vk == NULL)
+    return 0;
+
+  // descriptor sets live on the bound pipeline object (compute vs graphics)
+  const VKPipe::Pipeline &pipe = (stage == ShaderStage::Compute) ? vk->compute : vk->graphics;
+
+  uint64_t dynamicOffset = 0;
+  for(const VKPipe::DescriptorSet &set : pipe.descriptorSets)
+  {
+    for(const VKPipe::DynamicOffset &offs : set.dynamicOffsets)
+    {
+      if(set.descriptorSetResourceId == access.descriptorStore &&
+         offs.descriptorByteOffset == access.byteOffset)
+        dynamicOffset += offs.dynamicBufferByteOffset;
+    }
+  }
+  return dynamicOffset;
+}
+
 static QJsonObject tool_get_constant_buffers(ICaptureContext &ctx, QObject *anchor,
                                              const QJsonObject &args, bool &isError)
 {
@@ -879,7 +909,7 @@ static QJsonObject tool_get_constant_buffers(ICaptureContext &ctx, QObject *anch
       {
         b[lit("resource")] = resIdStr(d.resource);
         b[lit("resourceName")] = qs(ctx.GetResourceName(d.resource));
-        b[lit("byteOffset")] = (qint64)d.byteOffset;
+        b[lit("byteOffset")] = (qint64)(d.byteOffset + vulkanDynamicByteOffset(ctx, stage, ud.access));
         setByteSize(b, d.byteSize);
       }
       arr.append(b);
@@ -1592,10 +1622,20 @@ static QJsonObject tool_get_constant_buffer_contents(ICaptureContext &ctx, QObje
     pipeline = (stage == ShaderStage::Compute) ? pipe.GetComputePipelineObject()
                                                : pipe.GetGraphicsPipelineObject();
 
-    const UsedDescriptor ud = pipe.GetConstantBlock(stage, (uint32_t)slot, arrayIndex);
-    buffer = ud.descriptor.resource;
-    offset = ud.descriptor.byteOffset;
-    length = ud.descriptor.byteSize;
+    // Resolve the bound descriptor for this reflection slot by enumeration so we have the
+    // DescriptorAccess, then add any Vulkan dynamic-UBO offset to the descriptor's static base.
+    // A ring-buffer-backed block bound as a dynamic UBO would otherwise be read at the static base
+    // (typically 0) and come back all zeros. Mirrors VulkanPipelineStateViewer.
+    for(const UsedDescriptor &ud : pipe.GetConstantBlocks(stage))
+    {
+      if(ud.access.index == (uint32_t)slot && ud.access.arrayElement == arrayIndex)
+      {
+        buffer = ud.descriptor.resource;
+        offset = ud.descriptor.byteOffset + vulkanDynamicByteOffset(ctx, stage, ud.access);
+        length = ud.descriptor.byteSize;
+        break;
+      }
+    }
   });
 
   if(badSlot)
