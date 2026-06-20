@@ -23,6 +23,7 @@
  ******************************************************************************/
 
 #include "MCPTargetControl.h"
+#include <QDateTime>
 #include <QElapsedTimer>
 #include "Code/Interface/QRDInterface.h"
 
@@ -56,6 +57,17 @@ bool MCPTargetControl::connect(uint32_t ident, const QString &clientName, QStrin
   m_ClientName = clientName;
   m_DisconnectRequested = false;
   m_ConnectError = QString();
+
+  // Start each connection from a clean slate: a capture list or pending trigger left over from a
+  // previous connect/detach cycle must not bleed into this one. Otherwise it inflates captureCount
+  // and - worse - an old capture can be mistaken for a freshly triggered one (see triggerCapture).
+  {
+    QMutexLocker lock(&m_Lock);
+    m_Captures.clear();
+    m_PendingTriggerFrames = 0;
+    m_APIPresenting = false;
+    m_APISupported = false;
+  }
 
   m_Thread = std::thread(&MCPTargetControl::pumpThreadEntry, this);
 
@@ -126,15 +138,33 @@ bool MCPTargetControl::triggerCapture(uint32_t numFrames, int timeoutMs, QList<C
     return false;
   }
 
-  const int startCount = m_Captures.count();
+  // A capture is "ours" only if it was created at or after we issue this trigger. That causal test
+  // is what correctly separates the triggered capture from ones we must NOT return: on connect the
+  // target streams its PRE-EXISTING captures to the client as NewCapture messages (each preceded by
+  // a slow thumbnail read), so a stale capture can land in m_Captures while we wait here - but it
+  // carries its original, older creation time. Capture creation time is a Unix timestamp in seconds
+  // (RenderDoc's Timing::GetUnixTimestamp); capture and replay are co-located for a local capture,
+  // so it is directly comparable to our own wall clock. (Matching by list position or frame number
+  // instead races those re-sends and returns the wrong capture - the bug this fixes.)
+  const quint64 triggerUnixSec = (quint64)(QDateTime::currentMSecsSinceEpoch() / 1000);
+
   m_PendingTriggerFrames = numFrames < 1 ? 1 : numFrames;
 
   QElapsedTimer timer;
   timer.start();
 
-  // block (releasing m_Lock) until the pump thread appends a capture, the connection drops, or we
-  // time out
-  while(m_Connected && m_Captures.count() == startCount)
+  // Only consider captures appended from here on (skipping pre-existing captures already received and
+  // any earlier triggered capture still in the list), and among those only ones created no earlier
+  // than our trigger - i.e. not a slow pre-existing re-send arriving mid-wait.
+  int scanned = m_Captures.count();
+  auto collectNew = [&]() {
+    for(; scanned < m_Captures.count(); scanned++)
+      if(m_Captures[scanned].timestamp >= triggerUnixSec)
+        newCaptures.append(m_Captures[scanned]);
+  };
+
+  // block (releasing m_Lock) until our triggered capture arrives, the connection drops, or we time out
+  while(m_Connected && newCaptures.isEmpty())
   {
     const qint64 remaining = (qint64)timeoutMs - timer.elapsed();
     if(remaining <= 0)
@@ -143,15 +173,10 @@ bool MCPTargetControl::triggerCapture(uint32_t numFrames, int timeoutMs, QList<C
       break;
     }
 
-    if(!m_NewCaptureCond.wait(&m_Lock, (unsigned long)remaining))
-    {
-      timedOut = true;
-      break;
-    }
-  }
+    m_NewCaptureCond.wait(&m_Lock, (unsigned long)remaining);
 
-  for(int i = startCount; i < m_Captures.count(); i++)
-    newCaptures.append(m_Captures[i]);
+    collectNew();
+  }
 
   return true;
 }

@@ -538,7 +538,16 @@ with the pump thread only through guarded state:
 - Command flags (trigger a capture, disconnect), connection status, and the received-capture list
   are all guarded by `m_Lock`.
 - A `QWaitCondition` (`m_NewCaptureCond`) lets `trigger_capture` block for the resulting
-  `NewCapture` message up to a timeout, then return the capture file path(s).
+  `NewCapture` message up to a timeout, then return the capture file path(s). It must return *only*
+  the capture its own trigger produced, which is subtler than "the next capture to arrive": on
+  connect the target streams its **pre-existing** captures to the client as `NewCapture` messages
+  (each preceded by a slow thumbnail read), so a stale capture can land mid-wait. `trigger_capture`
+  therefore identifies its capture **causally, by creation timestamp** — it records the wall-clock
+  Unix second when it issues the trigger and accepts only captures created at/after that instant
+  (capture creation time is RenderDoc's `Timing::GetUnixTimestamp`, and capture + replay are
+  co-located for a local capture, so the clocks match). Matching by list position or frame number
+  instead races those re-sends and returns the wrong file. `connect()` also clears the capture list
+  so a previous attach's captures can't bleed into a new connection's `captureCount`.
 
 The injection itself (`RENDERDOC_InjectIntoProcess`) runs on the MCP worker thread, never the UI
 thread — the same reason `MainWindow` runs it on a background `LambdaThread`. Lifecycle details: a
