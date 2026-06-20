@@ -25,6 +25,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QMap>
 #include <QMutex>
 #include <QObject>
 #include <QString>
@@ -66,6 +67,16 @@ public:
   // the server for its whole lifetime; not connected until an attach_to_process call succeeds.
   MCPTargetControl *targetControl() { return m_Target; }
 
+  // Shader edit-and-replace bookkeeping: maps an original shader's id string to the built
+  // replacement's id string for the live replay (set by replace_shader, cleared by revert_shader).
+  // Replay-only and reversible; access is serialised with tool execution (m_ToolMutex).
+  void trackShaderReplacement(const QString &fromId, const QString &toId)
+  {
+    m_ShaderReplacements[fromId] = toId;
+  }
+  void untrackShaderReplacement(const QString &fromId) { m_ShaderReplacements.remove(fromId); }
+  QMap<QString, QString> shaderReplacements() const { return m_ShaderReplacements; }
+
   // Returns true if an Authorization header is required (a bearer token was loaded).
   bool authRequired() const { return !m_AuthToken.isEmpty(); }
   // Constant-time check of a presented bearer token against the configured one.
@@ -93,6 +104,9 @@ private:
   QString m_AuthToken;
   MCPServerThread *m_Thread = NULL;
   MCPTargetControl *m_Target = NULL;
+
+  // Active shader replacements (original shader id string -> built replacement id string).
+  QMap<QString, QString> m_ShaderReplacements;
 
   // Serialises tool execution so concurrent requests don't race the shared replay controller.
   QMutex m_ToolMutex;

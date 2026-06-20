@@ -5972,6 +5972,268 @@ static QJsonObject tool_connect_to_target(MCPServer *server, const QJsonObject &
 }
 
 /////////////////////////////////////////////////////////////////////////////////////////////
+// shader edit & replace (the only mutating replay capability)
+//
+// replace_shader compiles caller-supplied source and swaps it in for a bound shader in the live
+// replay (IReplayController::BuildTargetShader + ReplaceResource), then re-replays the current
+// event so subsequent reads reflect the edit - no recapture. It does NOT modify the .rdc on disk
+// and is reversible (revert_shader -> RemoveReplacement). Gated behind MCP_Server_AllowShaderEdit.
+
+static bool parseShaderEncoding(const QString &s, ShaderEncoding &enc)
+{
+  const QString e = s.trimmed().toLower();
+  if(e == lit("glsl"))
+    enc = ShaderEncoding::GLSL;
+  else if(e == lit("hlsl"))
+    enc = ShaderEncoding::HLSL;
+  else if(e == lit("spirv"))
+    enc = ShaderEncoding::SPIRV;
+  else if(e == lit("spirv-asm") || e == lit("spirvasm"))
+    enc = ShaderEncoding::SPIRVAsm;
+  else if(e == lit("slang"))
+    enc = ShaderEncoding::Slang;
+  else if(e == lit("dxbc"))
+    enc = ShaderEncoding::DXBC;
+  else if(e == lit("dxil"))
+    enc = ShaderEncoding::DXIL;
+  else
+    return false;
+  return true;
+}
+
+static QJsonObject tool_replace_shader(MCPServer *server, ICaptureContext &ctx,
+                                       const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, server, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  // Mutating the replay is opt-in, like process injection (but reversible and replay-only).
+  bool allowed = false;
+  GUIInvoke::blockcall(server, [&]() { allowed = ctx.Config().MCP_Server_AllowShaderEdit; });
+  if(!allowed)
+  {
+    isError = true;
+    return errorObj(lit("Shader editing is disabled. Set MCP_Server_AllowShaderEdit=true in "
+                        "UI.config to allow replacing a shader in the replay. It is replay-only "
+                        "(the capture file is never modified) and reversible via revert_shader."));
+  }
+
+  ShaderStage stage = ShaderStage::Vertex;
+  if(!parseStage(args.value(lit("stage")).toString(), stage))
+  {
+    isError = true;
+    return errorObj(lit("Missing or invalid 'stage' (vertex|hull|domain|geometry|pixel|compute)."));
+  }
+
+  const QString sourceStr = args.value(lit("source")).toString();
+  if(sourceStr.isEmpty())
+  {
+    isError = true;
+    return errorObj(lit("Missing 'source' (the full replacement shader text). It must be "
+                        "self-contained: resolve any #includes yourself, the replay compiler has "
+                        "no filesystem to find them."));
+  }
+
+  // Gather the bound shader's id, entry point, source encoding and compile flags (UI thread).
+  ResourceId origId;
+  rdcstr entry;
+  ShaderEncoding srcEnc = ShaderEncoding::Unknown;
+  ShaderCompileFlags flags;
+  QString resName;
+  bool found = false;
+  GUIInvoke::blockcall(server, [&]() {
+    const ShaderReflection *refl = ctx.CurPipelineState().GetShaderReflection(stage);
+    if(!refl)
+      return;
+    found = true;
+    origId = refl->resourceId;
+    entry = refl->entryPoint;
+    srcEnc = (refl->debugInfo.encoding != ShaderEncoding::Unknown) ? refl->debugInfo.encoding
+                                                                   : refl->encoding;
+    flags = refl->debugInfo.compileFlags;
+    resName = qs(ctx.GetResourceName(refl->resourceId));
+  });
+  if(!found)
+  {
+    isError = true;
+    return errorObj(lit("No shader bound at the requested stage for the current event."));
+  }
+
+  // Optional entry-point / encoding overrides.
+  const QString entryArg = args.value(lit("entryPoint")).toString();
+  if(!entryArg.isEmpty())
+    entry = entryArg.toUtf8().constData();
+
+  ShaderEncoding enc = srcEnc;
+  const QString encArg = args.value(lit("encoding")).toString();
+  if(!encArg.isEmpty() && !parseShaderEncoding(encArg, enc))
+  {
+    isError = true;
+    return errorObj(lit("Invalid 'encoding' (glsl|hlsl|spirv|spirv-asm|slang)."));
+  }
+  if(enc == ShaderEncoding::Unknown)
+    enc = ShaderEncoding::GLSL;
+
+  // Source text -> bytes, NUL-terminated for the text compilers.
+  QByteArray utf8 = sourceStr.toUtf8();
+  utf8.append('\0');
+  bytebuf source;
+  source.assign((const byte *)utf8.constData(), (size_t)utf8.size());
+
+  uint32_t eid = 0;
+  GUIInvoke::blockcall(server, [&]() { eid = ctx.CurEvent(); });
+
+  // Compile and apply on the replay thread.
+  ResourceId newId;
+  rdcstr errs;
+  rdcarray<ShaderEncoding> targets;
+  ctx.Replay().BlockInvoke([&](IReplayController *r) {
+    targets = r->GetTargetShaderEncodings();
+    rdctie(newId, errs) = r->BuildTargetShader(entry, enc, source, flags, stage);
+    if(newId != ResourceId())
+    {
+      r->ReplaceResource(origId, newId);
+      r->SetFrameEvent(eid, true);
+    }
+  });
+
+  QJsonObject o;
+  o[lit("stage")] = ToQStr(stage);
+  o[lit("resource")] = resIdStr(origId);
+  o[lit("resourceName")] = resName;
+  o[lit("encoding")] = ToQStr(enc);
+  o[lit("entryPoint")] = qs(entry);
+
+  QJsonArray encs;
+  for(ShaderEncoding e : targets)
+    encs.append(ToQStr(e));
+  o[lit("availableEncodings")] = encs;
+
+  if(newId == ResourceId())
+  {
+    isError = true;
+    o[lit("replaced")] = false;
+    o[lit("errors")] = errs.empty() ? lit("Shader compilation failed (no diagnostics returned). "
+                                          "Check the encoding is one of availableEncodings.")
+                                    : qs(errs);
+    return o;
+  }
+
+  server->trackShaderReplacement(resIdStr(origId), resIdStr(newId));
+
+  // Refresh the live UI so viewers (and metadata reads) reflect the edit too.
+  GUIInvoke::blockcall(server, [&]() { ctx.SetEventID({}, eid, eid, true); });
+
+  o[lit("replaced")] = true;
+  o[lit("replacementId")] = resIdStr(newId);
+  if(!errs.empty())
+    o[lit("warnings")] = qs(errs);
+  return o;
+}
+
+static QJsonObject tool_revert_shader(MCPServer *server, ICaptureContext &ctx,
+                                      const QJsonObject &args, bool &isError)
+{
+  QString why;
+  if(!captureReady(ctx, server, why))
+  {
+    isError = true;
+    return errorObj(why);
+  }
+
+  const QMap<QString, QString> repls = server->shaderReplacements();
+
+  QStringList toRevert;
+  const QString idArg = args.value(lit("resourceId")).toString();
+  if(!idArg.isEmpty())
+  {
+    if(!repls.contains(idArg))
+    {
+      isError = true;
+      return errorObj(
+          QFormatStr("No active shader replacement for %1 (see list_shader_replacements).")
+              .arg(idArg));
+    }
+    toRevert << idArg;
+  }
+  else
+  {
+    toRevert = repls.keys();    // default: revert everything
+  }
+
+  if(toRevert.isEmpty())
+  {
+    QJsonObject o;
+    o[lit("count")] = 0;
+    o[lit("note")] = lit("No active shader replacements.");
+    return o;
+  }
+
+  uint32_t eid = 0;
+  QList<ResourceId> ids;
+  GUIInvoke::blockcall(server, [&]() {
+    eid = ctx.CurEvent();
+    for(const QString &fromStr : toRevert)
+    {
+      ResourceId id;
+      if(resolveResourceId(ctx, fromStr, id))
+        ids.push_back(id);
+    }
+  });
+
+  ctx.Replay().BlockInvoke([&](IReplayController *r) {
+    for(const ResourceId &id : ids)
+      r->RemoveReplacement(id);
+    r->SetFrameEvent(eid, true);
+  });
+
+  QJsonArray arr;
+  for(const QString &fromStr : toRevert)
+  {
+    server->untrackShaderReplacement(fromStr);
+    arr.append(fromStr);
+  }
+
+  GUIInvoke::blockcall(server, [&]() { ctx.SetEventID({}, eid, eid, true); });
+
+  QJsonObject o;
+  o[lit("reverted")] = arr;
+  o[lit("count")] = arr.size();
+  return o;
+}
+
+static QJsonObject tool_list_shader_replacements(MCPServer *server, ICaptureContext &ctx,
+                                                 bool &isError)
+{
+  (void)isError;
+
+  const QMap<QString, QString> repls = server->shaderReplacements();
+
+  QJsonArray arr;
+  GUIInvoke::blockcall(server, [&]() {
+    for(auto it = repls.constBegin(); it != repls.constEnd(); ++it)
+    {
+      QJsonObject e;
+      e[lit("resource")] = it.key();
+      ResourceId from;
+      if(resolveResourceId(ctx, it.key(), from))
+        e[lit("resourceName")] = qs(ctx.GetResourceName(from));
+      e[lit("replacementId")] = it.value();
+      arr.append(e);
+    }
+  });
+
+  QJsonObject o;
+  o[lit("count")] = arr.size();
+  o[lit("replacements")] = arr;
+  return o;
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////
 // export & artifacts (serialise read-only data to JSON / Markdown files)
 //
 // These compose existing read-only handlers and write the result to disk under the same path
@@ -7151,6 +7413,48 @@ QJsonArray MCPServer::toolDefinitions()
         props));
   }
 
+  // shader edit & replace (mutating, replay-only, reversible)
+  {
+    QJsonObject props;
+    props[lit("stage")] = prop(lit("string"), lit("Pipeline stage of the bound shader to replace "
+                                                  "(vertex|hull|domain|geometry|pixel|compute)."));
+    props[lit("source")] = prop(lit("string"), lit("The full replacement shader source. Must be "
+                                                   "self-contained - resolve #includes yourself; "
+                                                   "the replay compiler has no filesystem."));
+    props[lit("encoding")] = prop(lit("string"), lit("Source encoding: glsl|hlsl|spirv|spirv-asm|"
+                                                     "slang. Defaults to the shader's original "
+                                                     "source encoding (see availableEncodings in "
+                                                     "the result)."));
+    props[lit("entryPoint")] =
+        prop(lit("string"), lit("Entry point name. Defaults to the original."));
+    tools.append(toolDef(
+        lit("replace_shader"),
+        lit("Compile 'source' and replace the shader bound at 'stage' in the live replay, then "
+            "re-replay the current event so subsequent reads (post-VS, debug, pixel/depth) reflect "
+            "the edit - no recapture. Replay-only: the .rdc file is not modified, and the change is "
+            "reversible with revert_shader. On a compile failure nothing is replaced and the errors "
+            "are returned. Gated behind the MCP_Server_AllowShaderEdit setting."),
+        props, QStringList() << lit("stage") << lit("source")));
+  }
+
+  {
+    QJsonObject props;
+    props[lit("resourceId")] = prop(lit("string"), lit("Revert only this shader (its original "
+                                                       "resource id, as returned by replace_shader "
+                                                       "or list_shader_replacements). Omit to "
+                                                       "revert all active replacements."));
+    tools.append(toolDef(
+        lit("revert_shader"),
+        lit("Undo shader replacements from replace_shader, restoring the captured shader(s) and "
+            "re-replaying the current event. Reverts all unless 'resourceId' is given."),
+        props));
+  }
+
+  tools.append(toolDef(lit("list_shader_replacements"),
+                       lit("List the shader replacements currently active in the replay (each with "
+                           "the original resource id/name and the built replacement id)."),
+                       QJsonObject()));
+
   return tools;
 }
 
@@ -7282,6 +7586,12 @@ bool MCPServer::callTool(const QString &name, const QJsonObject &args, QJsonObje
     payload = tool_list_targets(this, isError);
   else if(name == lit("connect_to_target"))
     payload = tool_connect_to_target(this, args, isError);
+  else if(name == lit("replace_shader"))
+    payload = tool_replace_shader(this, m_Ctx, args, isError);
+  else if(name == lit("revert_shader"))
+    payload = tool_revert_shader(this, m_Ctx, args, isError);
+  else if(name == lit("list_shader_replacements"))
+    payload = tool_list_shader_replacements(this, m_Ctx, isError);
   else
     return false;
 

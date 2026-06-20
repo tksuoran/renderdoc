@@ -399,6 +399,7 @@ DECLARE_REFLECTION_STRUCT(BugReport);
       ""                                                                                            \
       ":type: int");                                                                               \
   CONFIG_SETTING_VAL(public, int, int, MCP_Server_Port, 7398)                                      \
+  CONFIG_SETTING_VAL(public, bool, bool, MCP_Server_AllowShaderEdit, false)                                      \
                                                                                                    \
   DOCUMENT(                                                                                        \
       "A list of strings with saved formats for the buffer formatter. The first line is the "      \
